@@ -317,6 +317,42 @@ class TestAdvancedFeatures(unittest.TestCase):
         # KDE Plasma single-line status helper
         self.assertEqual(build_status_line(None), "NZXT: Servis Pasif")
 
+    def test_daemon_single_writer_calibrate_fan_command_persists_min_duty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            cmd_path = Path(tmp) / "command.json"
+            save_config(ControlConfig(), cfg_path)
+
+            client = MockLiquidctlClient()
+            orig_status = client.get_status
+
+            def flaky_fan2():
+                snap = orig_status()
+                if snap.smart_device and client._channel_duties["fan2"] < 40:
+                    snap.smart_device.fans[1].rpm = 0
+                return snap
+
+            client.get_status = flaky_fan2  # type: ignore[method-assign]
+            daemon = CoolingDaemon(
+                config_path=cfg_path,
+                state_path=state_path,
+                command_path=cmd_path,
+                client=client,
+                initialize_on_start=False,
+                notifications=MagicMock(),
+                sys_temps_reader=lambda: SystemTemps(cpu_temp_c=45.0),
+                kernel_warnings_reader=lambda: [],
+                process_list_reader=lambda: [],
+            )
+
+            send_daemon_command("calibrate_fan", {"channel": "fan2", "settle_sec": 0.0}, command_path=cmd_path)
+            st = daemon.tick()
+            self.assertEqual(daemon.config.fan_channels["fan2"].min_duty, 40)
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded.fan_channels["fan2"].min_duty, 40)
+            self.assertTrue(any("FAN2 kalibre edildi" in str(e.get("message", "")) for e in st.recent_events))
+
 
 if __name__ == "__main__":
     unittest.main()

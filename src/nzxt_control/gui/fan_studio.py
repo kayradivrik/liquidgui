@@ -136,8 +136,9 @@ class _ChannelCard(QFrame):
             self.mode_fixed_btn.setChecked(mode == "fixed")
             self.source_combo.setEnabled(mode == "curve" and self.mode_curve_btn.isEnabled())
             if mode == "fixed":
-                self.slider.setRange(MIN_FAN_DUTY, MAX_DUTY)
-                self.spin.setRange(MIN_FAN_DUTY, MAX_DUTY)
+                floor = max(MIN_FAN_DUTY, self._min_duty)
+                self.slider.setRange(floor, MAX_DUTY)
+                self.spin.setRange(floor, MAX_DUTY)
                 self.spin.setPrefix("")
                 self.spin.setSuffix(" %")
             else:

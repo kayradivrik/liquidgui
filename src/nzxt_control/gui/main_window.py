@@ -124,6 +124,7 @@ class ApplySettingsWorker(QThread):
         cpu_temp_c: Optional[float] = None,
         gpu_temp_c: Optional[float] = None,
         emergency: bool = False,
+        turbo: bool = False,
         has_kraken_fan: bool = False,
         apply_rgb: bool = False,
         parent: Optional[QWidget] = None,
@@ -136,15 +137,16 @@ class ApplySettingsWorker(QThread):
         self._cpu_temp_c = cpu_temp_c
         self._gpu_temp_c = gpu_temp_c
         self._emergency = emergency
+        self._turbo = turbo
         self._has_kraken_fan = has_kraken_fan
         self._apply_rgb = apply_rgb
 
     def run(self) -> None:
-        if self._emergency:
+        if self._emergency or self._turbo:
             results = self._client.apply_emergency_full_speed(
                 has_kraken_direct_fan=self._has_kraken_fan
             )
-            if self._config.rgb.emergency_red_alert:
+            if self._emergency and self._config.rgb.emergency_red_alert:
                 results.extend(
                     self._client.apply_rgb_lighting(
                         self._config.rgb,
@@ -797,6 +799,17 @@ class MainWindow(QMainWindow):
     def _on_calibrate_fan(self, channel: str) -> None:
         if channel not in SMART_FAN_CHANNELS:
             return
+        if self._daemon_state is not None and not self.mock_mode:
+            cmd_path = resolve_command_path(self.state_path.parent if self.state_path else None)
+            send_daemon_command(
+                "calibrate_fan",
+                {"channel": channel, "settle_sec": 2.0},
+                command_path=cmd_path,
+            )
+            self.footer_status.setText(
+                f"{channel.upper()} kalibrasyonu servise iletildi (~12sn, Olay Günlüğü'nden izleyin)..."
+            )
+            return
         if self._calibrate_worker is not None and self._calibrate_worker.isRunning():
             return
         self.footer_status.setText(
@@ -851,7 +864,7 @@ class MainWindow(QMainWindow):
                 self.footer_status.setText("Turbo %100 iptal edildi.")
             else:
                 self._local_turbo_until = now + 300.0
-                self._dispatch_apply(MAX_DUTY, emergency=True, apply_rgb=False)
+                self._dispatch_apply(MAX_DUTY, emergency=False, turbo=True, apply_rgb=False)
                 self.footer_status.setText("Turbo %100 (5 dk) aktif!")
 
     def _on_settings_apply(self) -> None:
@@ -1010,6 +1023,7 @@ class MainWindow(QMainWindow):
         self,
         fan_duty: int,
         emergency: bool = False,
+        turbo: bool = False,
         apply_rgb: bool = False,
     ) -> None:
         if self._apply_worker is not None and self._apply_worker.isRunning():
@@ -1023,6 +1037,7 @@ class MainWindow(QMainWindow):
             cpu_temp_c=self._last_cpu_temp,
             gpu_temp_c=self._last_gpu_temp,
             emergency=emergency,
+            turbo=turbo,
             has_kraken_fan=self._last_has_kraken_fan,
             apply_rgb=apply_rgb,
             parent=self,
@@ -1123,7 +1138,7 @@ class MainWindow(QMainWindow):
             elif turbo_rem > 0:
                 if self._last_applied_fan_duty != MAX_DUTY:
                     self._last_applied_fan_duty = MAX_DUTY
-                    self._dispatch_apply(MAX_DUTY, emergency=True, apply_rgb=False)
+                    self._dispatch_apply(MAX_DUTY, emergency=False, turbo=True, apply_rgb=False)
             else:
                 if self._was_emergency:
                     self._was_emergency = False
@@ -1213,6 +1228,16 @@ class MainWindow(QMainWindow):
             self._set_badge("NORMAL", "ok")
             self.alert_banner.setVisible(False)
 
+        # Sync active profile badge (including live GameMode / App Sync override)
+        eff_profile = daemon_state.active_profile if daemon_state else self.config.active_profile
+        eff_label = PROFILE_LABELS.get(eff_profile, eff_profile)
+        if daemon_state and daemon_state.game_mode_active and daemon_state.active_game_name:
+            self.active_profile_lbl.setText(f"Aktif: {eff_label} ({daemon_state.active_game_name})")
+        elif daemon_state and daemon_state.night_mode_active:
+            self.active_profile_lbl.setText(f"Aktif: {eff_label} (Gece)")
+        else:
+            self.active_profile_lbl.setText(f"Aktif: {eff_label}")
+
         # Update live system tray icon, menu status line & hover tooltip
         if self._tray is not None:
             icon = render_tray_icon(liquid_temp, tray_state)
@@ -1222,13 +1247,12 @@ class MainWindow(QMainWindow):
             rpm_txt = f"{pump_rpm} RPM" if pump_rpm is not None else "N/A"
             cpu_txt = f"{sys_temps.cpu_temp_c:.0f}°C" if sys_temps.cpu_temp_c is not None else "N/A"
             gpu_txt = f"{sys_temps.gpu_temp_c:.0f}°C" if sys_temps.gpu_temp_c is not None else "N/A"
-            prof_txt = PROFILE_LABELS.get(self.config.active_profile, self.config.active_profile)
             if self._tray_status_action is not None:
                 self._tray_status_action.setText(
                     f"Sıvı: {liq_txt} | Pompa: {rpm_txt} | CPU: {cpu_txt} | GPU: {gpu_txt}"
                 )
             self._tray.setToolTip(
-                f"NZXT Control | Sıvı: {liq_txt} | Pompa: {rpm_txt} | CPU: {cpu_txt} | GPU: {gpu_txt} | Profil: {prof_txt}"
+                f"NZXT Control | Sıvı: {liq_txt} | Pompa: {rpm_txt} | CPU: {cpu_txt} | GPU: {gpu_txt} | Profil: {eff_label}"
             )
 
         # Update 2x2 live KPI tiles with dynamic thermal color & micro progress bars
@@ -1390,8 +1414,8 @@ class MainWindow(QMainWindow):
             d_item = QTableWidgetItem(detail)
             v_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             if "ARIZA" in value:
-                v_item.setForeground(QColor("#f87171"))
-            d_item.setForeground(QColor("#94a3b8"))
+                v_item.setForeground(QColor("#e05252"))
+            d_item.setForeground(QColor("#7c8594"))
             self.telemetry_table.setItem(idx, 0, s_item)
             self.telemetry_table.setItem(idx, 1, v_item)
             self.telemetry_table.setItem(idx, 2, d_item)
@@ -1452,5 +1476,7 @@ class MainWindow(QMainWindow):
             self._telemetry_worker.wait(1500)
         if self._apply_worker is not None and self._apply_worker.isRunning():
             self._apply_worker.wait(1500)
+        if self._calibrate_worker is not None and self._calibrate_worker.isRunning():
+            self._calibrate_worker.wait(3000)
         event.accept()
         QApplication.quit()

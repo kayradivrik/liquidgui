@@ -42,6 +42,7 @@ from .config import (
     SMART_FAN_CHANNELS,
     load_config,
     resolve_config_path,
+    save_config,
 )
 from .diagnostics import (
     check_liquidctl_version,
@@ -209,6 +210,25 @@ class CoolingDaemon:
                 self._last_channel_duties.clear()
                 self._last_applied_fan_duty = None
                 self.event_log.add("INFO", "fan", f"Fan tanıma başladı: {ch.upper()} ({int(dur)}sn @ %85).")
+        elif action == "calibrate_fan":
+            ch = str(payload.get("channel", "")).lower()
+            settle = max(0.0, min(5.0, float(payload.get("settle_sec", 2.0))))
+            if ch in SMART_FAN_CHANNELS:
+                self.notifier.watchdog(f"{ch.upper()} kalibre ediliyor...")
+                res = self.client.calibrate_fan_min_start(ch, settle_sec=settle)
+                self.notifier.watchdog(f"{ch.upper()} kalibrasyon tamamlandı")
+                if res.success:
+                    self.config.fan_channels[ch].min_duty = res.recommended_min_duty
+                    self.config = self.config.sanitized()
+                    try:
+                        save_config(self.config, self.config_path)
+                        self._last_config_mtime = self._get_config_mtime()
+                    except OSError:
+                        pass
+                    self._invalidate_hardware_cache()
+                    self.event_log.add("INFO", "calibration", res.message)
+                else:
+                    self.event_log.add("WARNING", "calibration", res.message)
 
     def reload_config_if_changed(self, force: bool = False) -> bool:
         """Hot-reload JSON config on SIGHUP or file mtime change."""
@@ -641,8 +661,8 @@ class CoolingDaemon:
                 blind_flight_active=blind_flight,
                 target_pump_duty=MAX_DUTY if blind_flight else None,
                 target_fan_duty=target_fan,
-                game_mode_active=game_active,
-                active_game_name=game_name,
+                game_mode_active=active_app_or_game,
+                active_game_name=active_app_label,
                 night_mode_active=night_active,
                 turbo_remaining_sec=turbo_rem,
                 health=health,

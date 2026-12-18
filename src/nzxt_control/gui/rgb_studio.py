@@ -738,7 +738,7 @@ class RgbStudioWidget(QWidget):
         self._color_buttons.clear()
 
         if not ch.colors or ch.mode == "super-fixed":
-            placeholder = QLabel("—" if not ch.colors else "Yukarıdaki tekil LED kutularından boyayın.")
+            placeholder = QLabel("—" if not ch.colors else "Aşağıdaki tekil LED kutularından boyayın.")
             placeholder.setObjectName("mutedLabel")
             self.palette_row.addWidget(placeholder)
             self.palette_row.addStretch()
@@ -824,7 +824,7 @@ class RgbStudioWidget(QWidget):
         self._refresh_mode_constraints(sanitized)
         self._rebuild_palette_swatches(sanitized)
         self._suppress = False
-        self.preview.set_state(self._rgb, self._liquid_temp)
+        self.preview.set_state(self._rgb, self._liquid_temp, self._cpu_temp, self._gpu_temp)
 
     def _on_global_toggle(self) -> None:
         if self._suppress:
@@ -835,7 +835,13 @@ class RgbStudioWidget(QWidget):
         self._rgb.smart_sync = self.smart_sync_cb.isChecked()
         self._channel_buttons["kraken_logo"].setEnabled(not self._rgb.kraken_sync)
         self._channel_buttons["smart_led2"].setEnabled(not self._rgb.smart_sync)
-        self.preview.set_state(self._rgb, self._liquid_temp)
+        if self._rgb.kraken_sync and self._selected_channel == "kraken_logo":
+            self._select_channel("kraken_ring")
+            return
+        if self._rgb.smart_sync and self._selected_channel == "smart_led2":
+            self._select_channel("smart_led1")
+            return
+        self.preview.set_state(self._rgb, self._liquid_temp, self._cpu_temp, self._gpu_temp)
 
     def _apply_preset(self, preset_key: str) -> None:
         if preset_key not in RGB_PRESETS:

@@ -223,6 +223,20 @@ def handle_cli_args(argv: list[str]) -> Optional[int]:
         return 0
 
     if args.calibrate_fan:
+        state = None if args.mock else read_fresh_daemon_state(args.state_path)
+        if state is not None:
+            cmd_path = resolve_command_path(args.state_path.parent if args.state_path else None)
+            ok = send_daemon_command(
+                "calibrate_fan",
+                {"channel": args.calibrate_fan, "settle_sec": 2.0},
+                command_path=cmd_path,
+            )
+            print(
+                f"{args.calibrate_fan.upper()} kalibrasyon komutu arka plan servisine "
+                f"{'iletildi (~12sn içinde tamamlanır; olay günlüğünden izleyebilirsiniz)' if ok else 'iletilemedi'}."
+            )
+            return 0 if ok else 1
+
         cfg = load_config(args.config)
         cal_client: LiquidctlClient = (
             MockLiquidctlClient()
