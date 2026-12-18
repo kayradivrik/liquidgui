@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 from pathlib import Path
 from typing import Optional
@@ -554,6 +555,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     )
 
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setApplicationName("NZXT Control")

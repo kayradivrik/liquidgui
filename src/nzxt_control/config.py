@@ -62,6 +62,25 @@ AUX_THERMAL_CURVE: List[CurvePoint] = [(40, 35), (55, 50), (70, 75), (80, 95), (
 VALID_FAN_TEMP_SOURCES = ("liquid", "gpu", "cpu")
 
 
+def _safe_int(value: Any, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(round(float(value)))
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        val = float(value)
+        return default if (val != val) else val  # reject NaN
+    except (ValueError, TypeError):
+        return default
+
+
 @dataclass
 class FanChannelConfig:
     """Per-channel fan control settings for NZXT Smart Device V2 (fan1, fan2, fan3)."""
@@ -134,12 +153,12 @@ class FanChannelConfig:
         if not isinstance(data, dict):
             return cls(label=default_label).sanitized(default_label)
         return cls(
-            label=str(data.get("label", default_label)),
-            mode=str(data.get("mode", "curve")),
-            temp_source=str(data.get("temp_source", "liquid")),
-            fixed_duty=int(data.get("fixed_duty", 50)),
-            offset_pct=int(data.get("offset_pct", 0)),
-            min_duty=int(data.get("min_duty", MIN_FAN_DUTY)),
+            label=str(data.get("label") or default_label),
+            mode=str(data.get("mode") or "curve"),
+            temp_source=str(data.get("temp_source") or "liquid"),
+            fixed_duty=_safe_int(data.get("fixed_duty"), 50),
+            offset_pct=_safe_int(data.get("offset_pct"), 0),
+            min_duty=_safe_int(data.get("min_duty"), MIN_FAN_DUTY),
         ).sanitized(default_label)
 
 
@@ -275,23 +294,31 @@ class AutomationConfig:
         if not isinstance(data, dict):
             return cls().sanitized()
         d = cls()
+        raw_procs = data.get("game_processes")
+        procs = list(raw_procs) if isinstance(raw_procs, (list, tuple)) else list(d.game_processes)
+        raw_rules = data.get("app_sync_rules")
+        rules = (
+            [AppSyncRule.from_dict(r) for r in raw_rules]
+            if isinstance(raw_rules, (list, tuple))
+            else []
+        )
         return cls(
             game_mode_enabled=bool(data.get("game_mode_enabled", d.game_mode_enabled)),
-            game_profile=str(data.get("game_profile", d.game_profile)),
-            game_processes=list(data.get("game_processes", d.game_processes)),
-            app_sync_rules=[AppSyncRule.from_dict(r) for r in (data.get("app_sync_rules") or [])],
+            game_profile=str(data.get("game_profile") or d.game_profile),
+            game_processes=procs,
+            app_sync_rules=rules,
             night_mode_enabled=bool(data.get("night_mode_enabled", d.night_mode_enabled)),
-            night_start_hour=int(data.get("night_start_hour", d.night_start_hour)),
-            night_end_hour=int(data.get("night_end_hour", d.night_end_hour)),
-            night_dim_rgb_pct=int(data.get("night_dim_rgb_pct", d.night_dim_rgb_pct)),
+            night_start_hour=_safe_int(data.get("night_start_hour"), d.night_start_hour),
+            night_end_hour=_safe_int(data.get("night_end_hour"), d.night_end_hour),
+            night_dim_rgb_pct=_safe_int(data.get("night_dim_rgb_pct"), d.night_dim_rgb_pct),
             night_turn_off_rgb=bool(data.get("night_turn_off_rgb", d.night_turn_off_rgb)),
             night_use_silent_profile=bool(
                 data.get("night_use_silent_profile", d.night_use_silent_profile)
             ),
             smart_dnd=bool(data.get("smart_dnd", d.smart_dnd)),
             sound_alerts=bool(data.get("sound_alerts", d.sound_alerts)),
-            prewarn_temp_c=float(data.get("prewarn_temp_c", d.prewarn_temp_c)),
-            gpu_boost_temp_c=float(data.get("gpu_boost_temp_c", d.gpu_boost_temp_c)),
+            prewarn_temp_c=_safe_float(data.get("prewarn_temp_c"), d.prewarn_temp_c),
+            gpu_boost_temp_c=_safe_float(data.get("gpu_boost_temp_c"), d.gpu_boost_temp_c),
         ).sanitized()
 
 
@@ -455,31 +482,41 @@ class ControlConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ControlConfig":
+        if not isinstance(data, dict):
+            return cls().sanitized()
         defaults = cls()
-        raw_channels = data.get("fan_channels") or {}
+        raw_channels = data.get("fan_channels")
+        if not isinstance(raw_channels, dict):
+            raw_channels = {}
         fan_channels = {
             ch: FanChannelConfig.from_dict(raw_channels.get(ch), DEFAULT_FAN_LABELS[ch])
             for ch in SMART_FAN_CHANNELS
         }
+        raw_pump_curve = data.get("pump_curve")
+        pump_curve = raw_pump_curve if isinstance(raw_pump_curve, list) else defaults.pump_curve
+        raw_fan_curve = data.get("fan_curve")
+        fan_curve = raw_fan_curve if isinstance(raw_fan_curve, list) else defaults.fan_curve
+        raw_custom = data.get("custom_profiles")
+        custom_profiles = dict(raw_custom) if isinstance(raw_custom, dict) else {}
         return cls(
-            active_profile=str(data.get("active_profile", defaults.active_profile)),
-            pump_mode=str(data.get("pump_mode", defaults.pump_mode)),
-            pump_fixed_duty=int(data.get("pump_fixed_duty", defaults.pump_fixed_duty)),
-            pump_curve=data.get("pump_curve", defaults.pump_curve),
-            fan_curve=data.get("fan_curve", defaults.fan_curve),
+            active_profile=str(data.get("active_profile") or defaults.active_profile),
+            pump_mode=str(data.get("pump_mode") or defaults.pump_mode),
+            pump_fixed_duty=_safe_int(data.get("pump_fixed_duty"), defaults.pump_fixed_duty),
+            pump_curve=pump_curve,
+            fan_curve=fan_curve,
             smart_device_per_channel=bool(
                 data.get("smart_device_per_channel", defaults.smart_device_per_channel)
             ),
             fan_channels=fan_channels,
             rgb=RgbLightingConfig.from_dict(data.get("rgb", {})),
             automation=AutomationConfig.from_dict(data.get("automation", {})),
-            custom_profiles=dict(data.get("custom_profiles", {})),
-            poll_interval_sec=float(data.get("poll_interval_sec", defaults.poll_interval_sec)),
-            emergency_temp_c=float(data.get("emergency_temp_c", defaults.emergency_temp_c)),
-            kraken_match=str(data.get("kraken_match", defaults.kraken_match)),
-            smart_device_match=str(data.get("smart_device_match", defaults.smart_device_match)),
+            custom_profiles=custom_profiles,
+            poll_interval_sec=_safe_float(data.get("poll_interval_sec"), defaults.poll_interval_sec),
+            emergency_temp_c=_safe_float(data.get("emergency_temp_c"), defaults.emergency_temp_c),
+            kraken_match=str(data.get("kraken_match") or defaults.kraken_match),
+            smart_device_match=str(data.get("smart_device_match") or defaults.smart_device_match),
             smart_device_channel=str(
-                data.get("smart_device_channel", defaults.smart_device_channel)
+                data.get("smart_device_channel") or defaults.smart_device_channel
             ),
         ).sanitized()
 

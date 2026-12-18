@@ -832,12 +832,13 @@ class RgbStudioWidget(QWidget):
         if self._suppress:
             return
         is_kraken = self._is_kraken_channel(self._selected_channel)
+        is_logo = self._selected_channel == "kraken_logo"
         ch = self._current_channel_cfg()
         ch.mode = str(self.mode_combo.currentData())
         ch.speed = str(self.speed_combo.currentData())
         ch.direction = str(self.dir_combo.currentData())
         ch.brightness = self.brightness_slider.value()
-        sanitized = ch.sanitized(allow_kraken_only=is_kraken)
+        sanitized = ch.sanitized(allow_kraken_only=is_kraken, is_kraken_logo=is_logo)
         setattr(self._rgb, self._selected_channel, sanitized)
 
         self._suppress = True

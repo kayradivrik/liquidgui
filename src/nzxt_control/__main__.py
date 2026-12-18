@@ -17,7 +17,17 @@ def main() -> int:
     if cli_exit is not None:
         return cli_exit
 
-    from .gui.app import main as gui_main
+    try:
+        from .gui.app import main as gui_main
+    except ModuleNotFoundError as exc:
+        if "PyQt6" in str(exc):
+            print(
+                "[HATA] PyQt6 kurulu değil. Arch Linux üzerinde kurulum için:\n"
+                "  sudo pacman -S python-pyqt6 python-psutil liquidctl libnotify",
+                file=sys.stderr,
+            )
+            return 1
+        raise
 
     return gui_main(sys.argv[1:])
 

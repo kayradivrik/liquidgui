@@ -303,12 +303,19 @@ class RgbChannelConfig:
     ) -> "RgbChannelConfig":
         if not isinstance(data, dict):
             return cls().sanitized(allow_kraken_only=allow_kraken_only, is_kraken_logo=is_kraken_logo)
+        raw_colors = data.get("colors")
+        colors = list(raw_colors) if isinstance(raw_colors, (list, tuple)) else ["00d4ff"]
+        raw_bright = data.get("brightness", 100)
+        try:
+            brightness = int(round(float(raw_bright))) if raw_bright is not None else 100
+        except (ValueError, TypeError):
+            brightness = 100
         return cls(
-            mode=str(data.get("mode", "fixed")),
-            colors=list(data.get("colors", ["00d4ff"])),
-            speed=str(data.get("speed", "normal")),
-            direction=str(data.get("direction", "forward")),
-            brightness=int(data.get("brightness", 100)),
+            mode=str(data.get("mode") or "fixed"),
+            colors=colors,
+            speed=str(data.get("speed") or "normal"),
+            direction=str(data.get("direction") or "forward"),
+            brightness=brightness,
         ).sanitized(allow_kraken_only=allow_kraken_only, is_kraken_logo=is_kraken_logo)
 
 

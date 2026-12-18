@@ -243,12 +243,14 @@ class InsightsTabWidget(QWidget):
             self.pc_vram_lbl.setText("VRAM: —")
 
         if sys_temps.ram_used_gb is not None and sys_temps.ram_total_gb is not None:
+            pct_t = f" (%{sys_temps.ram_pct:.0f})" if sys_temps.ram_pct is not None else ""
             self.pc_ram_lbl.setText(
-                f"RAM: {sys_temps.ram_used_gb:.1f} / {sys_temps.ram_total_gb:.1f} GB (%{sys_temps.ram_pct:.0f})"
+                f"RAM: {sys_temps.ram_used_gb:.1f} / {sys_temps.ram_total_gb:.1f} GB{pct_t}"
             )
         if sys_temps.disk_used_gb is not None and sys_temps.disk_total_gb is not None:
+            dpct_t = f" (%{sys_temps.disk_pct:.0f})" if sys_temps.disk_pct is not None else ""
             self.pc_disk_lbl.setText(
-                f"Disk (/): {sys_temps.disk_used_gb:.0f} / {sys_temps.disk_total_gb:.0f} GB (%{sys_temps.disk_pct:.0f})"
+                f"Disk (/): {sys_temps.disk_used_gb:.0f} / {sys_temps.disk_total_gb:.0f} GB{dpct_t}"
             )
         if sys_temps.net_rx_mbps is not None and sys_temps.net_tx_mbps is not None:
             self.pc_net_lbl.setText(

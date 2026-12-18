@@ -68,6 +68,25 @@ def resolve_lock_path(runtime_dir: str | Path | None = None) -> Path:
     return rdir / LOCK_FILENAME
 
 
+def _num_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(round(float(val)))
+    except (ValueError, TypeError):
+        return default
+
+
+def _num_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+        return default if out != out else out
+    except (ValueError, TypeError):
+        return default
+
+
 @dataclass
 class DaemonState:
     """Serialized live state produced by CoolingDaemon and consumed by the GUI & Waybar CLI."""
@@ -234,15 +253,15 @@ class DaemonState:
             smart_device=smart,
             warnings=[str(w) for w in (snap_raw.get("warnings") or [])],
             error=snap_raw.get("error"),
-            timestamp=float(snap_raw.get("timestamp", data.get("updated_at", 0.0))),
+            timestamp=_num_float(snap_raw.get("timestamp", data.get("updated_at")), 0.0),
         )
 
-        st_raw = data.get("system_temps") or {}
+        st_raw = data.get("system_temps") if isinstance(data.get("system_temps"), dict) else {}
         sys_temps = SystemTemps(
             cpu_temp_c=st_raw.get("cpu_temp_c"),
-            cpu_source=str(st_raw.get("cpu_source", "")),
+            cpu_source=str(st_raw.get("cpu_source") or ""),
             gpu_temp_c=st_raw.get("gpu_temp_c"),
-            gpu_name=str(st_raw.get("gpu_name", "")),
+            gpu_name=str(st_raw.get("gpu_name") or ""),
             gpu_error=st_raw.get("gpu_error"),
             cpu_usage_pct=st_raw.get("cpu_usage_pct"),
             cpu_freq_mhz=st_raw.get("cpu_freq_mhz"),
@@ -262,28 +281,28 @@ class DaemonState:
         )
 
         return cls(
-            daemon_pid=int(data.get("daemon_pid", 0)),
-            daemon_started_at=float(data.get("daemon_started_at", 0.0)),
-            updated_at=float(data.get("updated_at", 0.0)),
-            poll_interval_sec=float(data.get("poll_interval_sec", 2.0)),
-            config_path=str(data.get("config_path", "")),
-            active_profile=str(data.get("active_profile", "balanced")),
+            daemon_pid=_num_int(data.get("daemon_pid"), 0),
+            daemon_started_at=_num_float(data.get("daemon_started_at"), 0.0),
+            updated_at=_num_float(data.get("updated_at"), 0.0),
+            poll_interval_sec=_num_float(data.get("poll_interval_sec"), 2.0),
+            config_path=str(data.get("config_path") or ""),
+            active_profile=str(data.get("active_profile") or "balanced"),
             emergency_active=bool(data.get("emergency_active", False)),
-            emergency_reason=str(data.get("emergency_reason", "")),
+            emergency_reason=str(data.get("emergency_reason") or ""),
             pump_stall_detected=bool(data.get("pump_stall_detected", False)),
             blind_flight_active=bool(data.get("blind_flight_active", False)),
-            consecutive_errors=int(data.get("consecutive_errors", 0)),
+            consecutive_errors=_num_int(data.get("consecutive_errors"), 0),
             target_pump_duty=data.get("target_pump_duty"),
             target_fan_duty=data.get("target_fan_duty"),
             game_mode_active=bool(data.get("game_mode_active", False)),
-            active_game_name=str(data.get("active_game_name", "")),
+            active_game_name=str(data.get("active_game_name") or ""),
             night_mode_active=bool(data.get("night_mode_active", False)),
-            turbo_remaining_sec=int(data.get("turbo_remaining_sec", 0)),
-            health_score=int(data.get("health_score", 100)),
-            health_status_label=str(data.get("health_status_label", "Mükemmel")),
+            turbo_remaining_sec=_num_int(data.get("turbo_remaining_sec"), 0),
+            health_score=_num_int(data.get("health_score"), 100),
+            health_status_label=str(data.get("health_status_label") or "Mükemmel"),
             health_issues=[str(i) for i in (data.get("health_issues") or [])],
             fan_stall_channels=[str(c) for c in (data.get("fan_stall_channels") or [])],
-            liquid_rate_c_per_min=float(data.get("liquid_rate_c_per_min", 0.0)),
+            liquid_rate_c_per_min=_num_float(data.get("liquid_rate_c_per_min"), 0.0),
             recent_events=[e for e in (data.get("recent_events") or []) if isinstance(e, dict)],
             kernel_driver_warnings=[str(w) for w in (data.get("kernel_driver_warnings") or [])],
             snapshot=snapshot,

@@ -38,6 +38,27 @@ class TestConfig(unittest.TestCase):
             fallback = load_config(cfg_file)
             self.assertEqual(fallback.active_profile, "balanced")
 
+    def test_hostile_null_fields_never_crash_config_or_state(self) -> None:
+        from nzxt_control.state import DaemonState
+
+        hostile_configs = [
+            {"active_profile": None, "pump_fixed_duty": None, "poll_interval_sec": None, "emergency_temp_c": None},
+            {"custom_profiles": None, "fan_channels": None, "rgb": None, "automation": None},
+            {"pump_curve": "bad", "fan_curve": None, "pump_fixed_duty": "NaN"},
+            {"automation": {"night_start_hour": None, "prewarn_temp_c": "abc", "game_processes": None, "app_sync_rules": None}},
+            {"rgb": {"kraken_ring": {"brightness": None, "colors": None, "mode": None}}},
+        ]
+        for hc in hostile_configs:
+            cfg = ControlConfig.from_dict(hc)
+            self.assertGreaterEqual(cfg.pump_fixed_duty, MIN_PUMP_DUTY)
+            self.assertLessEqual(cfg.emergency_temp_c, 40.0)
+            self.assertIsInstance(cfg.to_dict(), dict)
+
+        st = DaemonState.from_dict(
+            {"daemon_pid": None, "updated_at": None, "poll_interval_sec": None, "snapshot": None, "system_temps": None}
+        )
+        self.assertIsInstance(st.to_dict(), dict)
+
 
 if __name__ == "__main__":
     unittest.main()
