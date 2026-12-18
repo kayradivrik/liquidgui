@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from nzxt_control.sensors import read_cpu_temp_hwmon, read_gpu_temperature
+from nzxt_control.sensors import read_cpu_temp_hwmon, read_gpu_temp_hwmon, read_gpu_temperature
 
 
 class TestSensors(unittest.TestCase):
@@ -42,12 +42,31 @@ class TestSensors(unittest.TestCase):
         self.assertIsNone(err)
 
     def test_read_gpu_temperature_handles_missing_binary(self) -> None:
-        with patch("shutil.which", return_value=None):
-            temp, name, err = read_gpu_temperature()
+        with tempfile.TemporaryDirectory() as empty_hwmon, patch("shutil.which", return_value=None):
+            temp, name, err = read_gpu_temperature(hwmon_root=Path(empty_hwmon))
 
         self.assertIsNone(temp)
         self.assertEqual(name, "")
         self.assertIsNotNone(err)
+
+    def test_read_gpu_temperature_falls_back_to_amdgpu_hwmon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hw = root / "hwmon1"
+            hw.mkdir()
+            (hw / "name").write_text("amdgpu\n", encoding="utf-8")
+            (hw / "temp1_label").write_text("edge\n", encoding="utf-8")
+            (hw / "temp1_input").write_text("61500\n", encoding="utf-8")
+
+            t_hw, src_hw = read_gpu_temp_hwmon(hwmon_root=root)
+            self.assertEqual(t_hw, 61.5)
+            self.assertIn("amdgpu", src_hw)
+
+            with patch("shutil.which", return_value=None):
+                temp, name, err = read_gpu_temperature(hwmon_root=root)
+            self.assertEqual(temp, 61.5)
+            self.assertIn("amdgpu", name)
+            self.assertIsNone(err)
 
 
 if __name__ == "__main__":

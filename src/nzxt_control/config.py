@@ -18,6 +18,7 @@ from .safety import (
     MIN_PUMP_DUTY,
     clamp_fan_duty,
     clamp_pump_duty,
+    interpolate_curve,
     sanitize_curve,
 )
 
@@ -55,34 +56,56 @@ DEFAULT_FAN_LABELS = {
 }
 
 
+# Built-in safe reference curves when a fan channel tracks CPU or GPU temp directly
+AUX_THERMAL_CURVE: List[CurvePoint] = [(40, 35), (55, 50), (70, 75), (80, 95), (85, 100)]
+
+VALID_FAN_TEMP_SOURCES = ("liquid", "gpu", "cpu")
+
+
 @dataclass
 class FanChannelConfig:
     """Per-channel fan control settings for NZXT Smart Device V2 (fan1, fan2, fan3)."""
 
     label: str = "Fan"
-    mode: str = "curve"  # "curve" (tracks liquid temp + offset) or "fixed"
+    mode: str = "curve"  # "curve" (tracks selected sensor + offset) or "fixed"
+    temp_source: str = "liquid"  # "liquid", "gpu", or "cpu"
     fixed_duty: int = 50
     offset_pct: int = 0
 
     def sanitized(self, default_label: str = "Fan") -> "FanChannelConfig":
         mode = self.mode if self.mode in ("curve", "fixed") else "curve"
+        src = self.temp_source if self.temp_source in VALID_FAN_TEMP_SOURCES else "liquid"
         return FanChannelConfig(
             label=(self.label or default_label).strip()[:40] or default_label,
             mode=mode,
+            temp_source=src,
             fixed_duty=clamp_fan_duty(self.fixed_duty),
             offset_pct=max(-25, min(35, int(round(self.offset_pct)))),
         )
 
-    def compute_duty(self, curve_duty: int) -> int:
+    def compute_duty(
+        self,
+        curve_duty: int,
+        gpu_temp_c: float | None = None,
+        cpu_temp_c: float | None = None,
+    ) -> int:
         """Compute safe duty for this channel (strictly >= MIN_FAN_DUTY, never 0%)."""
         if self.mode == "fixed":
             return clamp_fan_duty(self.fixed_duty)
-        return clamp_fan_duty(curve_duty + self.offset_pct)
+
+        base = curve_duty
+        if self.temp_source == "gpu" and gpu_temp_c is not None:
+            base = _interpolate_aux_temp(gpu_temp_c)
+        elif self.temp_source == "cpu" and cpu_temp_c is not None:
+            base = _interpolate_aux_temp(cpu_temp_c)
+
+        return clamp_fan_duty(base + self.offset_pct)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "label": self.label,
             "mode": self.mode,
+            "temp_source": self.temp_source,
             "fixed_duty": self.fixed_duty,
             "offset_pct": self.offset_pct,
         }
@@ -94,9 +117,25 @@ class FanChannelConfig:
         return cls(
             label=str(data.get("label", default_label)),
             mode=str(data.get("mode", "curve")),
+            temp_source=str(data.get("temp_source", "liquid")),
             fixed_duty=int(data.get("fixed_duty", 50)),
             offset_pct=int(data.get("offset_pct", 0)),
         ).sanitized(default_label)
+
+
+def _interpolate_aux_temp(temp_c: float) -> int:
+    """Linearly interpolate a CPU/GPU temperature onto AUX_THERMAL_CURVE (clamped >= 30%)."""
+    if temp_c <= AUX_THERMAL_CURVE[0][0]:
+        return clamp_fan_duty(AUX_THERMAL_CURVE[0][1])
+    if temp_c >= AUX_THERMAL_CURVE[-1][0]:
+        return clamp_fan_duty(AUX_THERMAL_CURVE[-1][1])
+    for i in range(len(AUX_THERMAL_CURVE) - 1):
+        t0, d0 = AUX_THERMAL_CURVE[i]
+        t1, d1 = AUX_THERMAL_CURVE[i + 1]
+        if t0 <= temp_c <= t1:
+            ratio = (temp_c - t0) / (t1 - t0)
+            return clamp_fan_duty(d0 + ratio * (d1 - d0))
+    return clamp_fan_duty(AUX_THERMAL_CURVE[-1][1])
 
 
 def _default_fan_channels() -> Dict[str, FanChannelConfig]:

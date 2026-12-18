@@ -565,6 +565,7 @@ class MainWindow(QMainWindow):
         # --- Tab 2: Detailed Fan & Pump Studio ---
         self.fan_studio = FanStudioWidget()
         self.fan_studio.apply_requested.connect(self._on_fan_studio_apply)
+        self.fan_studio.identify_requested.connect(self._on_identify_fan)
 
         # --- Tab 3: Detailed RGB & Lighting Studio ---
         self.rgb_studio = RgbStudioWidget()
@@ -681,6 +682,24 @@ class MainWindow(QMainWindow):
         self.config = self.config.sanitized()
         self._load_config_into_ui()
         self._save_and_apply_config(apply_rgb=False)
+
+    def _on_identify_fan(self, channel: str) -> None:
+        if channel not in SMART_FAN_CHANNELS:
+            return
+        cmd_path = resolve_command_path(self.state_path.parent if self.state_path else None)
+        if self._daemon_state is not None and not self.mock_mode:
+            send_daemon_command(
+                "identify_fan",
+                {"channel": channel, "duration_sec": 5},
+                command_path=cmd_path,
+            )
+            self.footer_status.setText(f"Fan tanıma: {channel.upper()} 5 saniye %85 hızında dönüyor.")
+        else:
+            for ch in SMART_FAN_CHANNELS:
+                self.client.set_smart_device_fan_duty(85 if ch == channel else 40, channel=ch)
+            self._last_applied_fan_duty = None
+            self.footer_status.setText(f"Fan tanıma: {channel.upper()} 5 saniye %85 hızında dönüyor.")
+            QTimer.singleShot(5000, self._poll_telemetry)
 
     def _on_rgb_studio_apply(self) -> None:
         self.config.rgb = self.rgb_studio.to_rgb_config()
@@ -1185,6 +1204,8 @@ class MainWindow(QMainWindow):
                     det_parts.append(fan.control_mode)
                 det_txt = " • ".join(det_parts) if det_parts else "Smart Device V2"
                 rows.append((display_name, rpm_txt, det_txt))
+            if snapshot.smart_device.noise_db is not None:
+                rows.append(("Kasa Sesi", f"{snapshot.smart_device.noise_db:.0f} dB", "Smart Device V2"))
         elif snapshot.smart_device is None:
             rows.append(("Smart Device V2", "Bulunamadı", "Cihaz algılanmadı"))
 

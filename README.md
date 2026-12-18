@@ -5,12 +5,12 @@ Arch Linux üzerinde **NZXT Kraken X** (X42/X52/X62/X72 ve X53/X63/X73) sıvı s
 ## Özellikler ve Güvenlik Mimarisi
 
 - **Canlı Donanım İzleme (Sol Panel):**
-  - **Sıvı sıcaklığı (°C)**, **pompa RPM / görev %** ve **Smart Device V2 fan hızları** (`liquidctl --json status`).
-  - **CPU sıcaklığı** (`psutil` + `/sys/class/hwmon` yedeği) ve **GPU sıcaklığı** (`nvidia-smi`).
+  - **Sıvı sıcaklığı (°C)**, **pompa RPM / görev %**, **Smart Device V2 fan hızları** ve **dahili kasa ses sensörü (dB)** (`liquidctl --json status`).
+  - **CPU sıcaklığı** (`psutil` + `/sys/class/hwmon` yedeği) ve **GPU sıcaklığı** (NVIDIA `nvidia-smi` + AMD `amdgpu` / `hwmon` otomatik desteği).
   - Cihaz bulunamaması, izin hatası veya sürücü çakışması durumunda uygulama çökmez; net bir uyarı bandı gösterir.
 - **5 Sekmeli Kontrol Merkezi (Sağ Panel + Zengin Sistem Tepsisi):**
-  - **Eğri & Profil:** Tek tıkla **Sessiz / Dengeli / Performans** seçimi (`Ctrl+1/2/3`), canlı sıvı sıcaklığı işaretçili eğri grafiği ve üst barda **⚡ Turbo %100 (5 dk)** (`Ctrl+T`).
-  - **Fan & Pompa:** Kraken pompa için donanım eğrisi veya sabit hız (`%40–%100`); Smart Device V2 için senkronize veya bağımsız **`Fan 1 / Fan 2 / Fan 3`** (özel isim, sabit hız veya sıvı eğrisi + ofset).
+  - **Eğri & Profil:** Tek tıkla **Sessiz / Dengeli / Performans** seçimi (`Ctrl+1/2/3`), canlı sıvı sıcaklığı işaretçili eğri grafiği ve üst barda **Turbo %100 (5 dk)** (`Ctrl+T`).
+  - **Fan & Pompa:** Kraken pompa için korumalı donanım eğrisi veya sabit hız (`%40–%100`, `40°C`'de daima `%100`); Smart Device V2 için senkronize veya bağımsız **`Fan 1 / Fan 2 / Fan 3`** (özel isim, **Sıvı / GPU / CPU** sensör kaynağı seçimi, sabit hız veya eğri + ofset ve fiziksel fan bulmak için **Tanı 5sn** butonu).
   - **RGB & Işıklar:** Kraken X (`Halka`, `Logo`, `Senkronize`) ve Smart Device V2 (`LED 1`, `LED 2`, `Senkronize`) için 27 `liquidctl` efekti, 1–8 renk seçici, hız/yön/parlaklık, 6 hazır tema, **canlı sıvı sıcaklığına duyarlı RGB** ve acil durumda (`>40°C` / `0 RPM`) kasayı kırmızı yakma!
   - **Grafik & Sağlık:** Canlı çoklu zaman serisi grafiği (Sıvı/CPU/GPU/Fan), `%0–%100` Sağlık Skoru, `dT/dt` ısınma hızı, fan durma & pompa aşınma tespiti, CPU–Sıvı ΔT macun/montaj analizi, donmuş sensör kurtarma, Min/Ort/Maks oturum istatistikleri, CSV kayıt, Olay Günlüğü, tek-tık `USB Yeniden Başlat` ve Markdown Tanılama Raporu.
   - **Otomasyon:** **Otomatik Oyun Modu** (Steam/Proton/Lutris/`gamescope` süreç algılama + 30sn çıkış koruması), **Gece Modu** zamanlayıcısı, **Akıllı Oyun DND + Sesli Acil Alarm**, test bildirimi, XDG Autostart, özel isimlendirilebilir profiller ve JSON dışa/içe aktarma + `.bak` otomatik kurtarma.
@@ -74,6 +74,8 @@ sudo pacman -S liquidctl python-pyqt6 python-psutil libnotify
 `install-arch.sh` betiği `pip --break-system-packages` kullanmaz; uygulamayı `/opt/nzxt-control` altına kurarak doğrudan `pacman`'in yönettiği `python-pyqt6` ve `python-psutil` paketlerini kullanır (`pacman -Syu` güncellemelerinde bozulmaz):
 
 ```bash
+git clone https://github.com/kayradivrik/liquidgui.git
+cd liquidgui
 sudo bash scripts/install-arch.sh
 ```
 

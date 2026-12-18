@@ -138,6 +138,8 @@ class CoolingDaemon:
         self._was_turbo = False
         self._was_game_mode = False
         self._was_night_mode = False
+        self._identify_channel: Optional[str] = None
+        self._identify_until: float = 0.0
         self._next_reinit_error_count: int = BLIND_FLIGHT_ERROR_THRESHOLD
         self.consecutive_errors: int = 0
         self._last_wall_time: float = time.time()
@@ -186,6 +188,15 @@ class CoolingDaemon:
         elif action == "reinit_usb":
             self.event_log.add("WARNING", "usb", "Kullanıcı isteğiyle USB cihazlar yeniden başlatılıyor.")
             self.handle_resume()
+        elif action == "identify_fan":
+            ch = str(payload.get("channel", "")).lower()
+            dur = max(2.0, min(15.0, float(payload.get("duration_sec", 5.0))))
+            if ch in SMART_FAN_CHANNELS:
+                self._identify_channel = ch
+                self._identify_until = time.monotonic() + dur
+                self._last_channel_duties.clear()
+                self._last_applied_fan_duty = None
+                self.event_log.add("INFO", "fan", f"Fan tanıma başladı: {ch.upper()} ({int(dur)}sn @ %85).")
 
     def reload_config_if_changed(self, force: bool = False) -> bool:
         """Hot-reload JSON config on SIGHUP or file mtime change."""
@@ -733,41 +744,66 @@ class CoolingDaemon:
         self._sync_rgb(eff_rgb, liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp, emergency=False)
 
         if snapshot.smart_device is not None:
-            if self.config.smart_device_per_channel and not game_active:
-                applied_vals: list[int] = []
-                for ch in SMART_FAN_CHANNELS:
-                    ch_cfg = self.config.fan_channels[ch]
-                    ch_target = max(ch_cfg.compute_duty(fan_duty), health.gpu_fan_floor_pct)
-                    if should_apply_fan_duty(self._last_channel_duties.get(ch), ch_target, emergency=False):
-                        res = self.client.set_smart_device_fan_duty(ch_target, channel=ch)
+            # Safe 5-second Fan Identification pulse (only outside emergency & turbo)
+            if self._identify_channel is not None:
+                if time.monotonic() < self._identify_until:
+                    for ch in SMART_FAN_CHANNELS:
+                        duty_id = 85 if ch == self._identify_channel else 40
+                        if self._last_channel_duties.get(ch) != duty_id:
+                            res = self.client.set_smart_device_fan_duty(duty_id, channel=ch)
+                            if res.success:
+                                self._last_channel_duties[ch] = duty_id
+                    self._last_applied_fan_duty = 85
+                else:
+                    self._identify_channel = None
+                    self._identify_until = 0.0
+                    self._last_channel_duties.clear()
+                    self._last_applied_fan_duty = None
+
+            if self._identify_channel is None:
+                if self.config.smart_device_per_channel and not game_active:
+                    applied_vals: list[int] = []
+                    for ch in SMART_FAN_CHANNELS:
+                        ch_cfg = self.config.fan_channels[ch]
+                        ch_target = max(
+                            ch_cfg.compute_duty(
+                                fan_duty,
+                                gpu_temp_c=sys_temps.gpu_temp_c,
+                                cpu_temp_c=sys_temps.cpu_temp_c,
+                            ),
+                            health.gpu_fan_floor_pct,
+                        )
+                        if should_apply_fan_duty(self._last_channel_duties.get(ch), ch_target, emergency=False):
+                            res = self.client.set_smart_device_fan_duty(ch_target, channel=ch)
+                            if res.success:
+                                self._last_channel_duties[ch] = ch_target
+                                LOGGER.info(
+                                    "Sıvı: %s°C -> Smart Device V2 (%s/%s): %%%d",
+                                    f"{liquid_temp:.1f}" if liquid_temp is not None else "N/A",
+                                    ch,
+                                    ch_cfg.temp_source,
+                                    ch_target,
+                                )
+                            else:
+                                LOGGER.warning("Smart Device V2 (%s) güncellenemedi: %s", ch, res.message)
+                        applied_vals.append(self._last_channel_duties.get(ch, ch_target))
+                    if applied_vals:
+                        self._last_applied_fan_duty = max(applied_vals)
+                else:
+                    if should_apply_fan_duty(self._last_applied_fan_duty, fan_duty, emergency=False):
+                        res = self.client.set_smart_device_fan_duty(
+                            fan_duty, channel=self.config.smart_device_channel
+                        )
                         if res.success:
-                            self._last_channel_duties[ch] = ch_target
+                            self._last_applied_fan_duty = fan_duty
                             LOGGER.info(
-                                "Sıvı: %s°C -> Smart Device V2 (%s): %%%d",
+                                "Sıvı: %s°C -> Smart Device V2 fan: %%%d (hedef pompa: %%%d)",
                                 f"{liquid_temp:.1f}" if liquid_temp is not None else "N/A",
-                                ch,
-                                ch_target,
+                                fan_duty,
+                                pump_duty,
                             )
                         else:
-                            LOGGER.warning("Smart Device V2 (%s) güncellenemedi: %s", ch, res.message)
-                    applied_vals.append(self._last_channel_duties.get(ch, ch_target))
-                if applied_vals:
-                    self._last_applied_fan_duty = max(applied_vals)
-            else:
-                if should_apply_fan_duty(self._last_applied_fan_duty, fan_duty, emergency=False):
-                    res = self.client.set_smart_device_fan_duty(
-                        fan_duty, channel=self.config.smart_device_channel
-                    )
-                    if res.success:
-                        self._last_applied_fan_duty = fan_duty
-                        LOGGER.info(
-                            "Sıvı: %s°C -> Smart Device V2 fan: %%%d (hedef pompa: %%%d)",
-                            f"{liquid_temp:.1f}" if liquid_temp is not None else "N/A",
-                            fan_duty,
-                            pump_duty,
-                        )
-                    else:
-                        LOGGER.warning("Smart Device V2 güncellenemedi: %s", res.message)
+                            LOGGER.warning("Smart Device V2 güncellenemedi: %s", res.message)
 
         return self._publish_state(
             snapshot=snapshot,

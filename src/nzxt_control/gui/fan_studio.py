@@ -30,6 +30,7 @@ class _ChannelCard(QFrame):
     """Single Smart Device V2 fan channel control card (fan1, fan2, or fan3)."""
 
     changed = pyqtSignal()
+    identify_requested = pyqtSignal(str)
 
     def __init__(self, channel_key: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -41,7 +42,7 @@ class _ChannelCard(QFrame):
         layout.setContentsMargins(10, 9, 10, 9)
         layout.setSpacing(7)
 
-        # Row 1: Editable label + live RPM readout
+        # Row 1: Editable label + Identify button + live RPM readout
         top = QHBoxLayout()
         tag = QLabel(channel_key.upper())
         tag.setObjectName("channelTag")
@@ -50,11 +51,19 @@ class _ChannelCard(QFrame):
         self.label_edit.setPlaceholderText(f"{channel_key.upper()} adı...")
         self.label_edit.textEdited.connect(lambda _t: self._emit_change())
 
+        self.identify_btn = QPushButton("Tanı (5sn)")
+        self.identify_btn.setObjectName("miniButton")
+        self.identify_btn.setToolTip(
+            f"Kasada hangi fanın {channel_key.upper()} olduğunu bulmak için 5 saniye %85 döndürür"
+        )
+        self.identify_btn.clicked.connect(lambda: self.identify_requested.emit(self.channel_key))
+
         self.rpm_label = QLabel("-- RPM  (--%)")
         self.rpm_label.setObjectName("rpmBadge")
 
         top.addWidget(tag)
         top.addWidget(self.label_edit, stretch=1)
+        top.addWidget(self.identify_btn)
         top.addWidget(self.rpm_label)
         layout.addLayout(top)
 
@@ -67,14 +76,21 @@ class _ChannelCard(QFrame):
         self.duty_bar.setFixedHeight(6)
         layout.addWidget(self.duty_bar)
 
-        # Row 3: Mode selector + slider + spinbox
+        # Row 3: Mode + Source selector + slider + spinbox
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
+        ctrl.setSpacing(6)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Sıvı Eğrisi (+Ofset)", "curve")
-        self.mode_combo.addItem("Sabit Hız (%)", "fixed")
+        self.mode_combo.addItem("Eğri (+Ofset)", "curve")
+        self.mode_combo.addItem("Sabit (%)", "fixed")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Sıvı", "liquid")
+        self.source_combo.addItem("GPU", "gpu")
+        self.source_combo.addItem("CPU", "cpu")
+        self.source_combo.setToolTip("Eğri modunda bu fan kanalının takip edeceği sıcaklık sensörü")
+        self.source_combo.currentIndexChanged.connect(lambda _i: self._emit_change())
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.spin = QSpinBox()
@@ -82,6 +98,7 @@ class _ChannelCard(QFrame):
         self.spin.valueChanged.connect(self._on_spin_changed)
 
         ctrl.addWidget(self.mode_combo)
+        ctrl.addWidget(self.source_combo)
         ctrl.addWidget(self.slider, stretch=1)
         ctrl.addWidget(self.spin)
         layout.addLayout(ctrl)
@@ -91,6 +108,7 @@ class _ChannelCard(QFrame):
     def _apply_mode_ranges(self, mode: str) -> None:
         self._suppress = True
         try:
+            self.source_combo.setEnabled(mode == "curve")
             if mode == "fixed":
                 self.slider.setRange(MIN_FAN_DUTY, MAX_DUTY)
                 self.spin.setRange(MIN_FAN_DUTY, MAX_DUTY)
@@ -149,6 +167,8 @@ class _ChannelCard(QFrame):
             self.label_edit.setText(cfg.label)
             idx = self.mode_combo.findData(cfg.mode)
             self.mode_combo.setCurrentIndex(max(0, idx))
+            src_idx = self.source_combo.findData(cfg.temp_source)
+            self.source_combo.setCurrentIndex(max(0, src_idx))
             self._apply_mode_ranges(cfg.mode)
             val = cfg.fixed_duty if cfg.mode == "fixed" else cfg.offset_pct
             self.slider.setValue(val)
@@ -159,10 +179,12 @@ class _ChannelCard(QFrame):
 
     def to_config(self) -> FanChannelConfig:
         mode = str(self.mode_combo.currentData())
+        src = str(self.source_combo.currentData())
         val = self.spin.value()
         return FanChannelConfig(
             label=self.label_edit.text().strip() or self.channel_key.upper(),
             mode=mode,
+            temp_source=src,
             fixed_duty=val if mode == "fixed" else 50,
             offset_pct=val if mode == "curve" else 0,
         ).sanitized(self.channel_key.upper())
@@ -179,6 +201,7 @@ class FanStudioWidget(QWidget):
     """Detailed Pump & Smart Device V2 per-channel Fan Studio."""
 
     apply_requested = pyqtSignal()
+    identify_requested = pyqtSignal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -268,6 +291,7 @@ class FanStudioWidget(QWidget):
         c_layout.setSpacing(8)
         for ch in SMART_FAN_CHANNELS:
             card = _ChannelCard(ch)
+            card.identify_requested.connect(self.identify_requested.emit)
             self._cards[ch] = card
             c_layout.addWidget(card)
         layout.addWidget(self.channels_container)
@@ -301,7 +325,13 @@ class FanStudioWidget(QWidget):
 
     def _on_per_channel_toggled(self, checked: bool) -> None:
         self.sync_hint.setVisible(not checked)
-        self.channels_container.setEnabled(checked)
+        # Keep Identify buttons clickable even in sync mode so users can locate physical fans!
+        for card in self._cards.values():
+            card.label_edit.setEnabled(checked)
+            card.mode_combo.setEnabled(checked)
+            card.source_combo.setEnabled(checked and card.mode_combo.currentData() == "curve")
+            card.slider.setEnabled(checked)
+            card.spin.setEnabled(checked)
 
     def load_from_config(self, cfg: ControlConfig) -> None:
         self._suppress = True

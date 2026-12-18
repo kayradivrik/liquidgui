@@ -12,6 +12,7 @@ optdepends=(
     'nvidia-utils: nvidia-smi ile NVIDIA GPU sıcaklığı izleme'
 )
 backup=('etc/nzxt-control/config.json')
+install=nzxt-control.install
 source=()
 sha256sums=()
 

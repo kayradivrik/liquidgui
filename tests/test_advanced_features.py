@@ -205,6 +205,46 @@ class TestAdvancedFeatures(unittest.TestCase):
             self.assertEqual(consumed["action"], "reinit_usb")  # type: ignore[index]
             self.assertIsNone(consume_daemon_command(cmd_file))
 
+    def test_per_channel_gpu_source_and_identify_fan_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            cmd_path = Path(tmp) / "command.json"
+
+            cfg = ControlConfig()
+            cfg.apply_profile("balanced")
+            cfg.smart_device_per_channel = True
+            cfg.fan_channels["fan3"].temp_source = "gpu"
+            cfg.fan_channels["fan3"].offset_pct = 0
+            save_config(cfg, cfg_path)
+
+            client = MockLiquidctlClient()
+            client.set_simulated_liquid_temp(28.0)  # Liquid cool, GPU hot (70°C -> 75% duty)
+
+            daemon = CoolingDaemon(
+                config_path=cfg_path,
+                state_path=state_path,
+                command_path=cmd_path,
+                client=client,
+                initialize_on_start=False,
+                notifications=MagicMock(),
+                sys_temps_reader=lambda: SystemTemps(cpu_temp_c=45.0, gpu_temp_c=70.0),
+                kernel_warnings_reader=lambda: [],
+                process_list_reader=lambda: [],
+            )
+
+            daemon.tick()
+            # Fan 3 follows GPU (70°C -> 75%), while Fan 1 follows liquid (~41%)
+            self.assertEqual(client._channel_duties["fan3"], 75)
+            self.assertLess(client._channel_duties["fan1"], 55)
+
+            # Identify Fan 2 (5s @ 85%, others safe 40%)
+            send_daemon_command("identify_fan", {"channel": "fan2", "duration_sec": 5}, command_path=cmd_path)
+            daemon.tick()
+            self.assertEqual(client._channel_duties["fan2"], 85)
+            self.assertEqual(client._channel_duties["fan1"], 40)
+            self.assertEqual(client._channel_duties["fan3"], 40)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,31 @@
+post_install() {
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    chgrp -R wheel /etc/nzxt-control >/dev/null 2>&1 || true
+    chmod 775 /etc/nzxt-control >/dev/null 2>&1 || true
+    chmod 664 /etc/nzxt-control/config.json >/dev/null 2>&1 || true
+
+    echo "==> NZXT Control kuruldu!"
+    echo "==> Arka plan failsafe servisini etkinleştirmek için:"
+    echo "    sudo systemctl enable --now nzxt-control.service"
+    echo "==> Çekirdekte nzxt_smart2 / nzxt_kraken2 çakışması varsa:"
+    echo "    nzxt-control --check"
+}
+
+post_upgrade() {
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active --quiet nzxt-control.service; then
+        systemctl restart nzxt-control.service || true
+    fi
+}
+
+pre_remove() {
+    systemctl disable --now nzxt-control.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}

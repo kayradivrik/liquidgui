@@ -159,48 +159,107 @@ def read_cpu_temperature(hwmon_root: Path = Path("/sys/class/hwmon")) -> tuple[O
     return read_cpu_temp_hwmon(hwmon_root=hwmon_root)
 
 
-def read_gpu_temperature(timeout_sec: float = 2.0) -> tuple[Optional[float], str, Optional[str]]:
-    """Read NVIDIA GPU temperature via nvidia-smi."""
+GPU_HWMON_DRIVERS = ("amdgpu", "radeon", "nouveau")
+GPU_HWMON_LABELS = ("edge", "junction", "gpu", "temp1")
+
+
+def read_gpu_temp_hwmon(hwmon_root: Path = Path("/sys/class/hwmon")) -> tuple[Optional[float], str]:
+    """Read AMD/open-source GPU temperature from Linux /sys/class/hwmon."""
+    if not hwmon_root.exists():
+        return None, ""
+
+    candidates: dict[str, list[tuple[str, float]]] = {}
+    try:
+        hwmon_dirs = sorted(hwmon_root.iterdir())
+    except OSError:
+        return None, ""
+
+    for hwmon_dir in hwmon_dirs:
+        name_file = hwmon_dir / "name"
+        if not name_file.exists():
+            continue
+        try:
+            driver = name_file.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if driver not in GPU_HWMON_DRIVERS:
+            continue
+
+        readings: list[tuple[str, float]] = []
+        for temp_input in sorted(hwmon_dir.glob("temp*_input")):
+            try:
+                celsius = int(temp_input.read_text(encoding="utf-8").strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if not (0.0 < celsius < 130.0):
+                continue
+            label_file = temp_input.with_name(temp_input.name.replace("_input", "_label"))
+            label = ""
+            if label_file.exists():
+                try:
+                    label = label_file.read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    label = ""
+            readings.append((label, celsius))
+        if readings:
+            candidates[driver] = readings
+
+    for driver in GPU_HWMON_DRIVERS:
+        if driver not in candidates:
+            continue
+        readings = candidates[driver]
+        for pref in GPU_HWMON_LABELS:
+            for lbl, val in readings:
+                if lbl == pref or pref in lbl:
+                    return round(val, 1), f"hwmon:{driver} ({lbl or 'gpu'})"
+        return round(readings[0][1], 1), f"hwmon:{driver}"
+
+    return None, ""
+
+
+def read_gpu_temperature(
+    timeout_sec: float = 2.0,
+    hwmon_root: Path = Path("/sys/class/hwmon"),
+) -> tuple[Optional[float], str, Optional[str]]:
+    """Read GPU temperature via nvidia-smi first, falling back to Linux hwmon (amdgpu/radeon)."""
     nvidia_smi = shutil.which("nvidia-smi")
-    if not nvidia_smi:
-        return None, "", "nvidia-smi bulunamadı"
+    nvidia_err: Optional[str] = None
 
-    try:
-        proc = subprocess.run(
-            [
-                nvidia_smi,
-                "--query-gpu=name,temperature.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "", "nvidia-smi zaman aşımına uğradı"
-    except OSError as exc:
-        return None, "", f"nvidia-smi çalıştırılamadı: {exc}"
+    if nvidia_smi:
+        try:
+            proc = subprocess.run(
+                [
+                    nvidia_smi,
+                    "--query-gpu=name,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            if proc.returncode == 0:
+                first_line = next((line.strip() for line in proc.stdout.splitlines() if line.strip()), "")
+                parts = [p.strip() for p in first_line.split(",")]
+                if len(parts) >= 2:
+                    return round(float(parts[1]), 1), parts[0], None
+                nvidia_err = f"Beklenmeyen nvidia-smi çıktısı: {first_line}"
+            else:
+                err = (proc.stderr or proc.stdout).strip() or f"çıkış kodu {proc.returncode}"
+                nvidia_err = f"nvidia-smi hatası: {err}"
+        except subprocess.TimeoutExpired:
+            nvidia_err = "nvidia-smi zaman aşımına uğradı"
+        except (OSError, ValueError) as exc:
+            nvidia_err = f"nvidia-smi hatası: {exc}"
+    else:
+        nvidia_err = "nvidia-smi bulunamadı"
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip() or f"çıkış kodu {proc.returncode}"
-        return None, "", f"nvidia-smi hatası: {err}"
+    # Fallback: native Linux hwmon (AMD Radeon `amdgpu`, `radeon`, `nouveau`)
+    hw_temp, hw_src = read_gpu_temp_hwmon(hwmon_root=hwmon_root)
+    if hw_temp is not None:
+        return hw_temp, hw_src, None
 
-    first_line = next((line.strip() for line in proc.stdout.splitlines() if line.strip()), "")
-    if not first_line:
-        return None, "", "GPU verisi boş döndü"
-
-    parts = [p.strip() for p in first_line.split(",")]
-    if len(parts) < 2:
-        return None, "", f"Beklenmeyen nvidia-smi çıktısı: {first_line}"
-
-    gpu_name = parts[0]
-    try:
-        temp_c = round(float(parts[1]), 1)
-    except ValueError:
-        return None, gpu_name, f"Geçersiz GPU sıcaklığı: {parts[1]}"
-
-    return temp_c, gpu_name, None
+    return None, "", nvidia_err
 
 
 def read_system_temps() -> SystemTemps:
