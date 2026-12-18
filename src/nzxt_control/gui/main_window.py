@@ -72,6 +72,7 @@ from ..state import (
 from .curve_widget import CurvePreviewWidget
 from .fan_studio import FanStudioWidget
 from .insights_tab import InsightsTabWidget
+from .mini_window import MiniMonitorWindow
 from .rgb_studio import RgbStudioWidget
 from .settings_tab import SettingsTabWidget
 from .tray import render_tray_icon
@@ -119,6 +120,8 @@ class ApplySettingsWorker(QThread):
         config: ControlConfig,
         fan_duty: int,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
         emergency: bool = False,
         has_kraken_fan: bool = False,
         apply_rgb: bool = False,
@@ -129,6 +132,8 @@ class ApplySettingsWorker(QThread):
         self._config = config.sanitized()
         self._fan_duty = fan_duty
         self._liquid_temp_c = liquid_temp_c
+        self._cpu_temp_c = cpu_temp_c
+        self._gpu_temp_c = gpu_temp_c
         self._emergency = emergency
         self._has_kraken_fan = has_kraken_fan
         self._apply_rgb = apply_rgb
@@ -141,7 +146,11 @@ class ApplySettingsWorker(QThread):
             if self._config.rgb.emergency_red_alert:
                 results.extend(
                     self._client.apply_rgb_lighting(
-                        self._config.rgb, liquid_temp_c=self._liquid_temp_c, emergency=True
+                        self._config.rgb,
+                        liquid_temp_c=self._liquid_temp_c,
+                        cpu_temp_c=self._cpu_temp_c,
+                        gpu_temp_c=self._gpu_temp_c,
+                        emergency=True,
                     )
                 )
             ok = any(r.success for r in results)
@@ -158,7 +167,11 @@ class ApplySettingsWorker(QThread):
 
         if self._config.smart_device_per_channel:
             for ch in SMART_FAN_CHANNELS:
-                ch_duty = self._config.fan_channels[ch].compute_duty(self._fan_duty)
+                ch_duty = self._config.fan_channels[ch].compute_duty(
+                    self._fan_duty,
+                    gpu_temp_c=self._gpu_temp_c,
+                    cpu_temp_c=self._cpu_temp_c,
+                )
                 results.append(self._client.set_smart_device_fan_duty(ch_duty, channel=ch))
         else:
             results.append(
@@ -170,7 +183,11 @@ class ApplySettingsWorker(QThread):
         if self._apply_rgb:
             results.extend(
                 self._client.apply_rgb_lighting(
-                    self._config.rgb, liquid_temp_c=self._liquid_temp_c, emergency=False
+                    self._config.rgb,
+                    liquid_temp_c=self._liquid_temp_c,
+                    cpu_temp_c=self._cpu_temp_c,
+                    gpu_temp_c=self._gpu_temp_c,
+                    emergency=False,
                 )
             )
 
@@ -213,7 +230,11 @@ class MainWindow(QMainWindow):
         self._local_kernel_warnings: List[str] = [] if mock_mode else get_kernel_driver_warnings()
         self._last_liquid_temp: Optional[float] = None
         self._last_cpu_temp: Optional[float] = None
+        self._last_gpu_temp: Optional[float] = None
         self._last_pump_rpm: Optional[int] = None
+        self._mini_window = MiniMonitorWindow(self)
+        self._mini_window.restore_main_requested.connect(self._restore_from_mini)
+        self._mini_window.turbo_requested.connect(self._on_turbo_toggle)
         self._last_has_kraken_fan: bool = False
         self._last_applied_fan_duty: Optional[int] = None
         self._was_emergency: bool = False
@@ -274,6 +295,12 @@ class MainWindow(QMainWindow):
         title_col.addWidget(subtitle_lbl)
         header.addLayout(title_col)
         header.addStretch()
+
+        self.mini_btn = QPushButton("Mini Mod")
+        self.mini_btn.setObjectName("turboButton")
+        self.mini_btn.setToolTip("Yüzen kompakt pencereyi aç/kapat (Ctrl+M)")
+        self.mini_btn.clicked.connect(self._toggle_mini_mode)
+        header.addWidget(self.mini_btn)
 
         self.turbo_btn = QPushButton("Turbo %100")
         self.turbo_btn.setObjectName("turboButton")
@@ -336,6 +363,9 @@ class MainWindow(QMainWindow):
         toggle_action = menu.addAction("Pencereyi Göster / Gizle")
         toggle_action.triggered.connect(self._toggle_window_visibility)
 
+        mini_action = menu.addAction("Mini Mod (Yüzen Pencere)")
+        mini_action.triggered.connect(self._toggle_mini_mode)
+
         turbo_action = menu.addAction("Turbo %100 (5 dk)")
         turbo_action.triggered.connect(self._on_turbo_toggle)
         self._tray_turbo_action = turbo_action
@@ -368,6 +398,20 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+T"), self, activated=self._on_turbo_toggle)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._on_apply_clicked)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self._on_toggle_rgb_power)
+        QShortcut(QKeySequence("Ctrl+M"), self, activated=self._toggle_mini_mode)
+
+    def _toggle_mini_mode(self) -> None:
+        if self._mini_window.isVisible():
+            self._mini_window.hide()
+        else:
+            self._mini_window.show()
+            self._mini_window.raise_()
+
+    def _restore_from_mini(self) -> None:
+        self._mini_window.hide()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _toggle_window_visibility(self) -> None:
         if self.isVisible() and not self.isMinimized():
@@ -903,6 +947,8 @@ class MainWindow(QMainWindow):
             config=self.config,
             fan_duty=fan_duty,
             liquid_temp_c=self._last_liquid_temp,
+            cpu_temp_c=self._last_cpu_temp,
+            gpu_temp_c=self._last_gpu_temp,
             emergency=emergency,
             has_kraken_fan=self._last_has_kraken_fan,
             apply_rgb=apply_rgb,
@@ -941,11 +987,12 @@ class MainWindow(QMainWindow):
         pump_rpm = snapshot.kraken.pump_rpm if snapshot.kraken else None
         self._last_liquid_temp = liquid_temp
         self._last_cpu_temp = sys_temps.cpu_temp_c
+        self._last_gpu_temp = sys_temps.gpu_temp_c
         self._last_pump_rpm = pump_rpm
         self._last_has_kraken_fan = bool(snapshot.kraken and snapshot.kraken.has_direct_fan)
         self.curve_widget.set_current_liquid_temp(liquid_temp)
         self.fan_studio.update_live_snapshot(snapshot)
-        self.rgb_studio.set_live_liquid_temp(liquid_temp)
+        self.rgb_studio.set_live_temps(liquid_temp, sys_temps.cpu_temp_c, sys_temps.gpu_temp_c)
 
         if daemon_state is not None:
             mode_tags = [f"PID {daemon_state.daemon_pid}"]
@@ -1043,12 +1090,20 @@ class MainWindow(QMainWindow):
         self.insights_tab.update_insights(
             samples=list(self.health_monitor.history),
             monitor=self.health_monitor,
+            sys_temps=sys_temps,
             score=daemon_state.health_score if daemon_state else local_health.score,
             status_label=daemon_state.health_status_label if daemon_state else local_health.status_label,
             issues=daemon_state.health_issues if daemon_state else local_health.issues,
             rate_c_per_min=daemon_state.liquid_rate_c_per_min if daemon_state else local_health.liquid_rate_c_per_min,
             daemon_started_at=daemon_state.daemon_started_at if daemon_state else 0.0,
             events=daemon_state.recent_events if daemon_state else [e.to_dict() for e in self.local_events.recent(30)],
+        )
+        self._mini_window.update_metrics(
+            snapshot=snapshot,
+            sys_temps=sys_temps,
+            active_profile=daemon_state.active_profile if daemon_state else self.config.active_profile,
+            emergency=emergency,
+            turbo_rem=turbo_rem,
         )
 
         # Update top banner & status badge
@@ -1286,6 +1341,7 @@ class MainWindow(QMainWindow):
             return
 
         self._timer.stop()
+        self._mini_window.hide()
         if self._tray is not None:
             self._tray.hide()
         if self._telemetry_worker is not None and self._telemetry_worker.isRunning():

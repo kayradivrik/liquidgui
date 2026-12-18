@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .automation import DEFAULT_GAME_PROCESSES
-from .rgb import RgbLightingConfig
+from .rgb import RGB_PRESETS, RgbLightingConfig
 from .safety import (
     CurvePoint,
     EMERGENCY_LIQUID_TEMP_C,
@@ -146,12 +146,53 @@ def _default_fan_channels() -> Dict[str, FanChannelConfig]:
 
 
 @dataclass
+class AppSyncRule:
+    """Per-application cooling profile + RGB theme rule (NZXT CAM App Sync equivalent)."""
+
+    process_name: str
+    cooling_profile: str = "performance"
+    rgb_preset: str = ""  # Empty = keep current RGB; or key from RGB_PRESETS
+    enabled: bool = True
+
+    def sanitized(self) -> "AppSyncRule":
+        proc = (self.process_name or "").strip().lower()[:64]
+        rgb_key = self.rgb_preset if self.rgb_preset in RGB_PRESETS else ""
+        return AppSyncRule(
+            process_name=proc,
+            cooling_profile=(self.cooling_profile or "performance").strip()[:40],
+            rgb_preset=rgb_key,
+            enabled=bool(self.enabled),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        c = self.sanitized()
+        return {
+            "process_name": c.process_name,
+            "cooling_profile": c.cooling_profile,
+            "rgb_preset": c.rgb_preset,
+            "enabled": c.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AppSyncRule":
+        if not isinstance(data, dict):
+            return cls(process_name="").sanitized()
+        return cls(
+            process_name=str(data.get("process_name", "")),
+            cooling_profile=str(data.get("cooling_profile", "performance")),
+            rgb_preset=str(data.get("rgb_preset", "")),
+            enabled=bool(data.get("enabled", True)),
+        ).sanitized()
+
+
+@dataclass
 class AutomationConfig:
-    """GameMode, Night schedule, Smart DND, audible emergency alarm, and secondary thresholds."""
+    """GameMode, App Sync rules, Night schedule, Smart DND, audible alarm, and secondary thresholds."""
 
     game_mode_enabled: bool = True
     game_profile: str = "performance"
     game_processes: List[str] = field(default_factory=lambda: list(DEFAULT_GAME_PROCESSES))
+    app_sync_rules: List[AppSyncRule] = field(default_factory=list)
     night_mode_enabled: bool = False
     night_start_hour: int = 23
     night_end_hour: int = 8
@@ -168,10 +209,16 @@ class AutomationConfig:
         clean_procs = [str(p).strip().lower() for p in (self.game_processes or []) if str(p).strip()]
         if not clean_procs:
             clean_procs = list(DEFAULT_GAME_PROCESSES)
+        clean_rules: List[AppSyncRule] = []
+        for raw_r in (self.app_sync_rules or [])[:50]:
+            r = raw_r.sanitized() if isinstance(raw_r, AppSyncRule) else AppSyncRule.from_dict(raw_r)
+            if r.process_name:
+                clean_rules.append(r)
         return AutomationConfig(
             game_mode_enabled=bool(self.game_mode_enabled),
             game_profile=game_prof,
             game_processes=clean_procs[:100],
+            app_sync_rules=clean_rules,
             night_mode_enabled=bool(self.night_mode_enabled),
             night_start_hour=int(self.night_start_hour) % 24,
             night_end_hour=int(self.night_end_hour) % 24,
@@ -190,6 +237,7 @@ class AutomationConfig:
             "game_mode_enabled": c.game_mode_enabled,
             "game_profile": c.game_profile,
             "game_processes": list(c.game_processes),
+            "app_sync_rules": [r.to_dict() for r in c.app_sync_rules],
             "night_mode_enabled": c.night_mode_enabled,
             "night_start_hour": c.night_start_hour,
             "night_end_hour": c.night_end_hour,
@@ -211,6 +259,7 @@ class AutomationConfig:
             game_mode_enabled=bool(data.get("game_mode_enabled", d.game_mode_enabled)),
             game_profile=str(data.get("game_profile", d.game_profile)),
             game_processes=list(data.get("game_processes", d.game_processes)),
+            app_sync_rules=[AppSyncRule.from_dict(r) for r in (data.get("app_sync_rules") or [])],
             night_mode_enabled=bool(data.get("night_mode_enabled", d.night_mode_enabled)),
             night_start_hour=int(data.get("night_start_hour", d.night_start_hour)),
             night_end_hour=int(data.get("night_end_hour", d.night_end_hour)),

@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 from .rgb import (
+    DYNAMIC_THERMAL_MODES,
     RGB_MODE_MAP,
     RgbChannelConfig,
     RgbLightingConfig,
-    liquid_temp_to_hex_color,
+    temp_to_hex_color,
 )
 from .safety import (
     CurvePoint,
@@ -416,13 +417,20 @@ class LiquidctlClient:
         channel: str,
         channel_cfg: RgbChannelConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
         allow_kraken_only: bool = True,
     ) -> List[str]:
         clean = channel_cfg.sanitized(allow_kraken_only=allow_kraken_only)
         mode = clean.mode
 
-        if mode == "liquid-temp":
-            color_hex = liquid_temp_to_hex_color(liquid_temp_c, brightness_pct=clean.brightness)
+        if mode in DYNAMIC_THERMAL_MODES:
+            if mode == "cpu-temp":
+                color_hex = temp_to_hex_color(cpu_temp_c, source="cpu", brightness_pct=clean.brightness)
+            elif mode == "gpu-temp":
+                color_hex = temp_to_hex_color(gpu_temp_c, source="gpu", brightness_pct=clean.brightness)
+            else:
+                color_hex = temp_to_hex_color(liquid_temp_c, source="liquid", brightness_pct=clean.brightness)
             return ["--match", match, "set", channel, "color", "fixed", color_hex]
 
         spec = RGB_MODE_MAP[mode]
@@ -440,11 +448,19 @@ class LiquidctlClient:
         channel: str,
         channel_cfg: RgbChannelConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
     ) -> CommandResult:
         """Apply an RGB lighting mode to Kraken X (`sync`, `ring`, or `logo`)."""
         chan = channel if channel in ("sync", "ring", "logo", "external") else "sync"
         args = self._build_color_args(
-            self.kraken_match, chan, channel_cfg, liquid_temp_c=liquid_temp_c, allow_kraken_only=True
+            self.kraken_match,
+            chan,
+            channel_cfg,
+            liquid_temp_c=liquid_temp_c,
+            cpu_temp_c=cpu_temp_c,
+            gpu_temp_c=gpu_temp_c,
+            allow_kraken_only=True,
         )
         code, out, err = self._run(args)
         if code == 0:
@@ -460,6 +476,8 @@ class LiquidctlClient:
         channel: str,
         channel_cfg: RgbChannelConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
     ) -> CommandResult:
         """Apply an RGB lighting mode to NZXT Smart Device V2 (`sync`, `led1`, or `led2`)."""
         chan = channel if channel in ("sync", "led1", "led2") else "sync"
@@ -468,6 +486,8 @@ class LiquidctlClient:
             chan,
             channel_cfg,
             liquid_temp_c=liquid_temp_c,
+            cpu_temp_c=cpu_temp_c,
+            gpu_temp_c=gpu_temp_c,
             allow_kraken_only=False,
         )
         code, out, err = self._run(args)
@@ -483,6 +503,8 @@ class LiquidctlClient:
         self,
         rgb_cfg: RgbLightingConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
         emergency: bool = False,
     ) -> List[CommandResult]:
         """Apply full RGB configuration (or emergency red alert / off) across Kraken & Smart Device V2."""
@@ -502,24 +524,19 @@ class LiquidctlClient:
                 self.set_smart_device_color("sync", off_cfg),
             ]
 
+        kw = dict(liquid_temp_c=liquid_temp_c, cpu_temp_c=cpu_temp_c, gpu_temp_c=gpu_temp_c)
         results: List[CommandResult] = []
         if clean.kraken_sync:
-            results.append(self.set_kraken_color("sync", clean.kraken_ring, liquid_temp_c=liquid_temp_c))
+            results.append(self.set_kraken_color("sync", clean.kraken_ring, **kw))
         else:
-            results.append(self.set_kraken_color("ring", clean.kraken_ring, liquid_temp_c=liquid_temp_c))
-            results.append(self.set_kraken_color("logo", clean.kraken_logo, liquid_temp_c=liquid_temp_c))
+            results.append(self.set_kraken_color("ring", clean.kraken_ring, **kw))
+            results.append(self.set_kraken_color("logo", clean.kraken_logo, **kw))
 
         if clean.smart_sync:
-            results.append(
-                self.set_smart_device_color("sync", clean.smart_led1, liquid_temp_c=liquid_temp_c)
-            )
+            results.append(self.set_smart_device_color("sync", clean.smart_led1, **kw))
         else:
-            results.append(
-                self.set_smart_device_color("led1", clean.smart_led1, liquid_temp_c=liquid_temp_c)
-            )
-            results.append(
-                self.set_smart_device_color("led2", clean.smart_led2, liquid_temp_c=liquid_temp_c)
-            )
+            results.append(self.set_smart_device_color("led1", clean.smart_led1, **kw))
+            results.append(self.set_smart_device_color("led2", clean.smart_led2, **kw))
         return results
 
 
@@ -630,9 +647,17 @@ class MockLiquidctlClient(LiquidctlClient):
         channel: str,
         channel_cfg: RgbChannelConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
     ) -> CommandResult:
         args = self._build_color_args(
-            self.kraken_match, channel, channel_cfg, liquid_temp_c=liquid_temp_c, allow_kraken_only=True
+            self.kraken_match,
+            channel,
+            channel_cfg,
+            liquid_temp_c=liquid_temp_c,
+            cpu_temp_c=cpu_temp_c,
+            gpu_temp_c=gpu_temp_c,
+            allow_kraken_only=True,
         )
         self._applied_rgb[f"kraken:{channel}"] = args
         return CommandResult(True, f"[Simülasyon] Kraken ({channel}) RGB uygulandı.", ["liquidctl", *args])
@@ -642,12 +667,16 @@ class MockLiquidctlClient(LiquidctlClient):
         channel: str,
         channel_cfg: RgbChannelConfig,
         liquid_temp_c: Optional[float] = None,
+        cpu_temp_c: Optional[float] = None,
+        gpu_temp_c: Optional[float] = None,
     ) -> CommandResult:
         args = self._build_color_args(
             self.smart_device_match,
             channel,
             channel_cfg,
             liquid_temp_c=liquid_temp_c,
+            cpu_temp_c=cpu_temp_c,
+            gpu_temp_c=gpu_temp_c,
             allow_kraken_only=False,
         )
         self._applied_rgb[f"smart:{channel}"] = args

@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..health import HealthAssessment, HealthMonitor, HistorySample
+from ..sensors import SystemTemps, read_system_specs
 from .history_widget import HistoryChartWidget
 
 
@@ -92,6 +94,50 @@ class InsightsTabWidget(QWidget):
         self.history_chart = HistoryChartWidget()
         layout.addWidget(self.history_chart)
 
+        # --- Extended PC Monitoring (CPU%, MHz, GPU%, W, VRAM, RAM, Disk, Network) ---
+        pc_card = QFrame()
+        pc_card.setObjectName("subCard")
+        pc_layout = QVBoxLayout(pc_card)
+        pc_layout.setContentsMargins(10, 8, 10, 8)
+        pc_layout.setSpacing(6)
+
+        pc_title = QLabel("Genişletilmiş PC İzleme")
+        pc_title.setObjectName("subSectionTitle")
+        pc_layout.addWidget(pc_title)
+
+        pc_grid = QGridLayout()
+        pc_grid.setSpacing(6)
+        self.pc_cpu_lbl = QLabel("CPU: --% • -- MHz")
+        self.pc_gpu_lbl = QLabel("GPU: --% • -- MHz • -- W")
+        self.pc_ram_lbl = QLabel("RAM: -- / -- GB (--%)")
+        self.pc_disk_lbl = QLabel("Disk (/): -- / -- GB (--%)")
+        self.pc_net_lbl = QLabel("Ağ: ↓ -- Mbps  ↑ -- Mbps")
+        self.pc_vram_lbl = QLabel("VRAM: -- / -- MB")
+        for lbl in (
+            self.pc_cpu_lbl,
+            self.pc_gpu_lbl,
+            self.pc_ram_lbl,
+            self.pc_disk_lbl,
+            self.pc_net_lbl,
+            self.pc_vram_lbl,
+        ):
+            lbl.setObjectName("mutedLabel")
+        pc_grid.addWidget(self.pc_cpu_lbl, 0, 0)
+        pc_grid.addWidget(self.pc_gpu_lbl, 0, 1)
+        pc_grid.addWidget(self.pc_ram_lbl, 1, 0)
+        pc_grid.addWidget(self.pc_vram_lbl, 1, 1)
+        pc_grid.addWidget(self.pc_disk_lbl, 2, 0)
+        pc_grid.addWidget(self.pc_net_lbl, 2, 1)
+        pc_layout.addLayout(pc_grid)
+
+        self.specs_lbl = QLabel("")
+        self.specs_lbl.setObjectName("mutedLabel")
+        self.specs_lbl.setWordWrap(True)
+        self._specs_loaded_gpu = ""
+        self._refresh_specs_label("")
+        pc_layout.addWidget(self.specs_lbl)
+        layout.addWidget(pc_card)
+
         # --- Session Min / Avg / Max Stats Card ---
         stats_card = QFrame()
         stats_card.setObjectName("subCard")
@@ -159,10 +205,19 @@ class InsightsTabWidget(QWidget):
             self.csv_btn.setText("CSV Kaydı Başlat")
             self.csv_btn.setToolTip("Sıcaklık ve RPM verilerini CSV olarak kaydet")
 
+    def _refresh_specs_label(self, gpu_name: str) -> None:
+        specs = read_system_specs(gpu_name_hint=gpu_name)
+        self._specs_loaded_gpu = gpu_name
+        self.specs_lbl.setText(
+            f"Sistem: {specs.os_release} ({specs.kernel}) • {specs.cpu_model} ({specs.cpu_cores} iş parçacığı) • "
+            f"{specs.ram_total_gb:.0f} GB RAM • GPU: {specs.gpu_name}"
+        )
+
     def update_insights(
         self,
         samples: List[HistorySample],
         monitor: HealthMonitor,
+        sys_temps: SystemTemps,
         score: int,
         status_label: str,
         issues: List[str],
@@ -171,6 +226,36 @@ class InsightsTabWidget(QWidget):
         events: List[Dict[str, object]],
     ) -> None:
         self.history_chart.set_samples(samples)
+
+        # Extended PC Monitoring readouts
+        cpu_u = f"%{sys_temps.cpu_usage_pct:.0f}" if sys_temps.cpu_usage_pct is not None else "--%"
+        cpu_f = f"{sys_temps.cpu_freq_mhz} MHz" if sys_temps.cpu_freq_mhz is not None else "-- MHz"
+        self.pc_cpu_lbl.setText(f"CPU: {cpu_u} • {cpu_f}")
+
+        gpu_u = f"%{sys_temps.gpu_usage_pct:.0f}" if sys_temps.gpu_usage_pct is not None else "--%"
+        gpu_f = f"{sys_temps.gpu_freq_mhz} MHz" if sys_temps.gpu_freq_mhz is not None else "-- MHz"
+        gpu_w = f"{sys_temps.gpu_power_w:.0f} W" if sys_temps.gpu_power_w is not None else "-- W"
+        self.pc_gpu_lbl.setText(f"GPU: {gpu_u} • {gpu_f} • {gpu_w}")
+
+        if sys_temps.gpu_vram_used_mb is not None and sys_temps.gpu_vram_total_mb is not None:
+            self.pc_vram_lbl.setText(f"VRAM: {sys_temps.gpu_vram_used_mb} / {sys_temps.gpu_vram_total_mb} MB")
+        else:
+            self.pc_vram_lbl.setText("VRAM: —")
+
+        if sys_temps.ram_used_gb is not None and sys_temps.ram_total_gb is not None:
+            self.pc_ram_lbl.setText(
+                f"RAM: {sys_temps.ram_used_gb:.1f} / {sys_temps.ram_total_gb:.1f} GB (%{sys_temps.ram_pct:.0f})"
+            )
+        if sys_temps.disk_used_gb is not None and sys_temps.disk_total_gb is not None:
+            self.pc_disk_lbl.setText(
+                f"Disk (/): {sys_temps.disk_used_gb:.0f} / {sys_temps.disk_total_gb:.0f} GB (%{sys_temps.disk_pct:.0f})"
+            )
+        if sys_temps.net_rx_mbps is not None and sys_temps.net_tx_mbps is not None:
+            self.pc_net_lbl.setText(
+                f"Ağ: ↓ {sys_temps.net_rx_mbps:.2f} Mbps  ↑ {sys_temps.net_tx_mbps:.2f} Mbps"
+            )
+        if sys_temps.gpu_name and sys_temps.gpu_name != self._specs_loaded_gpu:
+            self._refresh_specs_label(sys_temps.gpu_name)
 
         # Health badge colors (restrained, consistent with top status badge)
         if score >= 90:

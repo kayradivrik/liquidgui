@@ -41,8 +41,10 @@ class RgbModeSpec:
 # Complete effect catalog for NZXT Kraken X (X2/X3) and Smart Device V2
 RGB_MODES: Tuple[RgbModeSpec, ...] = (
     RgbModeSpec("liquid-temp", "Sıvı Sıcaklığı (Canlı)", 0, 0, supports_speed=False, software_dynamic=True),
+    RgbModeSpec("cpu-temp", "CPU Sıcaklığı (Canlı)", 0, 0, supports_speed=False, software_dynamic=True),
+    RgbModeSpec("gpu-temp", "GPU Sıcaklığı (Canlı)", 0, 0, supports_speed=False, software_dynamic=True),
     RgbModeSpec("fixed", "Sabit Renk", 1, 1, supports_speed=False),
-    RgbModeSpec("super-fixed", "Çoklu LED Sabit (8 LED)", 1, 8, supports_speed=False),
+    RgbModeSpec("super-fixed", "Tekil LED Boyama (8–40 LED)", 1, 40, supports_speed=False),
     RgbModeSpec("breathing", "Nefes Alma", 1, 8, supports_speed=True),
     RgbModeSpec("super-breathing", "Süper Nefes", 1, 8, supports_speed=True),
     RgbModeSpec("fading", "Yumuşak Renk Geçişi", 2, 8, supports_speed=True),
@@ -70,6 +72,11 @@ RGB_MODES: Tuple[RgbModeSpec, ...] = (
 )
 
 RGB_MODE_MAP: Dict[str, RgbModeSpec] = {m.key: m for m in RGB_MODES}
+
+DYNAMIC_THERMAL_MODES = ("liquid-temp", "cpu-temp", "gpu-temp")
+
+KRAKEN_MAX_SUPER_FIXED_LEDS = 8
+SMART_MAX_SUPER_FIXED_LEDS = 40
 
 # Kraken-only effects not supported on Smart Device V2
 KRAKEN_ONLY_MODES = {"tai-chi", "water-cooler", "loading", "wings"}
@@ -105,23 +112,36 @@ def scale_hex_brightness(hex_color: str, brightness_pct: int) -> str:
     return f"{r:02x}{g:02x}{b:02x}"
 
 
-def liquid_temp_to_hex_color(temp_c: float | None, brightness_pct: int = 100) -> str:
-    """Map liquid temperature (°C) smoothly to a vivid thermal status color.
-
-    - <= 25°C : Cool Ice Cyan   (#00d4ff)
-    - 30°C    : Mint Emerald    (#10b981)
-    - 35°C    : Warm Amber      (#f59e0b)
-    - >= 40°C : Critical Red    (#ff1100)
-    """
+def temp_to_hex_color(
+    temp_c: float | None,
+    source: str = "liquid",
+    brightness_pct: int = 100,
+) -> str:
+    """Map liquid, CPU, or GPU temperature (°C) smoothly to a vivid thermal status color."""
     if temp_c is None:
         return scale_hex_brightness("38bdf8", brightness_pct)
 
-    stops: Tuple[Tuple[float, Tuple[int, int, int]], ...] = (
-        (25.0, (0, 212, 255)),
-        (30.0, (16, 185, 129)),
-        (35.0, (245, 158, 11)),
-        (40.0, (255, 17, 0)),
-    )
+    if source == "cpu":
+        stops: Tuple[Tuple[float, Tuple[int, int, int]], ...] = (
+            (40.0, (0, 212, 255)),
+            (55.0, (16, 185, 129)),
+            (72.0, (245, 158, 11)),
+            (85.0, (255, 17, 0)),
+        )
+    elif source == "gpu":
+        stops = (
+            (40.0, (0, 212, 255)),
+            (55.0, (16, 185, 129)),
+            (72.0, (245, 158, 11)),
+            (83.0, (255, 17, 0)),
+        )
+    else:
+        stops = (
+            (25.0, (0, 212, 255)),
+            (30.0, (16, 185, 129)),
+            (35.0, (245, 158, 11)),
+            (40.0, (255, 17, 0)),
+        )
 
     if temp_c <= stops[0][0]:
         r, g, b = stops[0][1]
@@ -140,6 +160,42 @@ def liquid_temp_to_hex_color(temp_c: float | None, brightness_pct: int = 100) ->
                 break
 
     return scale_hex_brightness(f"{r:02x}{g:02x}{b:02x}", brightness_pct)
+
+
+def liquid_temp_to_hex_color(temp_c: float | None, brightness_pct: int = 100) -> str:
+    """Backward-compatible liquid temperature color helper."""
+    return temp_to_hex_color(temp_c, source="liquid", brightness_pct=brightness_pct)
+
+
+def build_gradient_colors(start_hex: str, end_hex: str, count: int) -> List[str]:
+    """Generate `count` smoothly interpolated hex colors for Per-LED painting."""
+    n = max(1, min(40, int(count)))
+    s = normalize_hex_color(start_hex)
+    e = normalize_hex_color(end_hex)
+    sr, sg, sb = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    er, eg, eb = int(e[0:2], 16), int(e[2:4], 16), int(e[4:6], 16)
+    if n == 1:
+        return [s]
+    out: List[str] = []
+    for i in range(n):
+        t = i / (n - 1)
+        r = int(round(sr + t * (er - sr)))
+        g = int(round(sg + t * (eg - sg)))
+        b = int(round(sb + t * (eb - sb)))
+        out.append(f"{r:02x}{g:02x}{b:02x}")
+    return out
+
+
+def build_rainbow_colors(count: int) -> List[str]:
+    """Generate `count` evenly spaced rainbow hex colors for Per-LED painting."""
+    import colorsys
+
+    n = max(1, min(40, int(count)))
+    out: List[str] = []
+    for i in range(n):
+        r, g, b = colorsys.hsv_to_rgb(i / max(1, n), 0.92, 1.0)
+        out.append(f"{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}")
+    return out
 
 
 @dataclass
@@ -162,15 +218,19 @@ class RgbChannelConfig:
         direction = self.direction if self.direction in VALID_RGB_DIRECTIONS else "forward"
         brightness = max(10, min(100, int(round(self.brightness))))
 
+        max_colors = spec.max_colors
+        if mode == "super-fixed":
+            max_colors = KRAKEN_MAX_SUPER_FIXED_LEDS if allow_kraken_only else SMART_MAX_SUPER_FIXED_LEDS
+
         norm_colors = [normalize_hex_color(c) for c in (self.colors or []) if c]
-        if spec.max_colors == 0:
+        if max_colors == 0:
             norm_colors = []
         else:
             if not norm_colors:
                 norm_colors = ["00d4ff"]
             while len(norm_colors) < spec.min_colors:
                 norm_colors.append("7c3aed" if len(norm_colors) % 2 == 1 else "00d4ff")
-            norm_colors = norm_colors[: spec.max_colors]
+            norm_colors = norm_colors[:max_colors]
 
         return RgbChannelConfig(
             mode=mode,
@@ -254,7 +314,7 @@ class RgbLightingConfig:
             channels.append(self.kraken_logo)
         if not self.smart_sync:
             channels.append(self.smart_led2)
-        return any(ch.mode == "liquid-temp" for ch in channels)
+        return any(ch.mode in DYNAMIC_THERMAL_MODES for ch in channels)
 
     def to_dict(self) -> Dict[str, Any]:
         clean = self.sanitized()

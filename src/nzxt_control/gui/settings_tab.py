@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -23,7 +24,8 @@ from PyQt6.QtWidgets import (
 )
 
 from ..autostart import is_autostart_enabled
-from ..config import BUILTIN_PROFILES, ControlConfig, PROFILE_LABELS
+from ..config import AppSyncRule, BUILTIN_PROFILES, ControlConfig, PROFILE_LABELS
+from ..rgb import RGB_PRESETS
 
 
 class SettingsTabWidget(QWidget):
@@ -78,6 +80,52 @@ class SettingsTabWidget(QWidget):
         g_layout.addWidget(g_lbl)
         g_layout.addWidget(self.game_procs_edit)
         layout.addWidget(game_card)
+
+        # --- 1b. App Sync (Per-Application Cooling + RGB Rules) ---
+        self._app_rules: list[AppSyncRule] = []
+        app_card = QFrame()
+        app_card.setObjectName("subCard")
+        ap_layout = QVBoxLayout(app_card)
+        ap_layout.setContentsMargins(10, 9, 10, 9)
+        ap_layout.setSpacing(6)
+
+        ap_title = QLabel("Uygulama Bazlı Profiller (App Sync)")
+        ap_title.setObjectName("subSectionTitle")
+        ap_layout.addWidget(ap_title)
+
+        self.app_rule_list = QListWidget()
+        self.app_rule_list.setObjectName("eventList")
+        self.app_rule_list.setFixedHeight(78)
+        ap_layout.addWidget(self.app_rule_list)
+
+        ap_row = QHBoxLayout()
+        ap_row.setSpacing(6)
+        self.app_proc_edit = QLineEdit()
+        self.app_proc_edit.setPlaceholderText("Süreç (ör. cs2, blender)")
+
+        self.app_cool_combo = QComboBox()
+        for k in BUILTIN_PROFILES:
+            self.app_cool_combo.addItem(PROFILE_LABELS[k], k)
+
+        self.app_rgb_combo = QComboBox()
+        self.app_rgb_combo.addItem("RGB: Değişmesin", "")
+        for pkey, (plabel, _pcfg) in RGB_PRESETS.items():
+            self.app_rgb_combo.addItem(f"RGB: {plabel}", pkey)
+
+        add_rule_btn = QPushButton("Ekle")
+        add_rule_btn.setObjectName("miniButton")
+        add_rule_btn.clicked.connect(self._on_add_app_rule)
+        del_rule_btn = QPushButton("Sil")
+        del_rule_btn.setObjectName("miniButton")
+        del_rule_btn.clicked.connect(self._on_delete_app_rule)
+
+        ap_row.addWidget(self.app_proc_edit, stretch=1)
+        ap_row.addWidget(self.app_cool_combo)
+        ap_row.addWidget(self.app_rgb_combo)
+        ap_row.addWidget(add_rule_btn)
+        ap_row.addWidget(del_rule_btn)
+        ap_layout.addLayout(ap_row)
+        layout.addWidget(app_card)
 
         # --- 2. Night Schedule Card ---
         night_card = QFrame()
@@ -241,6 +289,34 @@ class SettingsTabWidget(QWidget):
         if not self._suppress:
             self.autostart_toggled.emit(checked)
 
+    def _refresh_app_rule_list(self) -> None:
+        self.app_rule_list.clear()
+        for r in self._app_rules:
+            cool_lbl = PROFILE_LABELS.get(r.cooling_profile, r.cooling_profile)
+            rgb_lbl = RGB_PRESETS[r.rgb_preset][0] if r.rgb_preset in RGB_PRESETS else "Değişmesin"
+            self.app_rule_list.addItem(f"{r.process_name}  →  Soğutma: {cool_lbl}  |  RGB: {rgb_lbl}")
+
+    def _on_add_app_rule(self) -> None:
+        proc = self.app_proc_edit.text().strip().lower()
+        if not proc:
+            return
+        rule = AppSyncRule(
+            process_name=proc,
+            cooling_profile=str(self.app_cool_combo.currentData()),
+            rgb_preset=str(self.app_rgb_combo.currentData()),
+        ).sanitized()
+        # Replace if rule for same process already exists
+        self._app_rules = [r for r in self._app_rules if r.process_name != rule.process_name]
+        self._app_rules.append(rule)
+        self.app_proc_edit.clear()
+        self._refresh_app_rule_list()
+
+    def _on_delete_app_rule(self) -> None:
+        row = self.app_rule_list.currentRow()
+        if 0 <= row < len(self._app_rules):
+            self._app_rules.pop(row)
+            self._refresh_app_rule_list()
+
     def load_from_config(self, cfg: ControlConfig) -> None:
         self._suppress = True
         try:
@@ -249,6 +325,15 @@ class SettingsTabWidget(QWidget):
             idx = self.game_profile_combo.findData(a.game_profile)
             self.game_profile_combo.setCurrentIndex(max(0, idx))
             self.game_procs_edit.setText(", ".join(a.game_processes))
+
+            # Sync cooling profile dropdown (built-in + custom named profiles)
+            self.app_cool_combo.clear()
+            for k in BUILTIN_PROFILES:
+                self.app_cool_combo.addItem(PROFILE_LABELS[k], k)
+            for cname in sorted(cfg.custom_profiles.keys()):
+                self.app_cool_combo.addItem(f"Özel: {cname}", cname)
+            self._app_rules = [r.sanitized() for r in a.app_sync_rules]
+            self._refresh_app_rule_list()
 
             self.night_mode_cb.setChecked(a.night_mode_enabled)
             self.night_start_spin.setValue(a.night_start_hour)
@@ -278,6 +363,7 @@ class SettingsTabWidget(QWidget):
         a.game_processes = [
             p.strip().lower() for p in self.game_procs_edit.text().split(",") if p.strip()
         ]
+        a.app_sync_rules = [r.sanitized() for r in self._app_rules]
         a.night_mode_enabled = self.night_mode_cb.isChecked()
         a.night_start_hour = self.night_start_spin.value()
         a.night_end_hour = self.night_end_spin.value()

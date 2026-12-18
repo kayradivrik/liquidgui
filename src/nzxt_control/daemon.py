@@ -33,8 +33,9 @@ import time
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from .automation import GameDetector, TurboTimer, is_in_night_window
+from .automation import AppSyncMatcher, GameDetector, TurboTimer, is_in_night_window
 from .config import (
+    AppSyncRule,
     BUILTIN_PROFILES,
     ControlConfig,
     PROFILE_LABELS,
@@ -46,7 +47,12 @@ from .diagnostics import get_kernel_driver_warnings, inspect_kernel_drivers
 from .health import EventLog, HealthAssessment, HealthMonitor
 from .liquidctl_client import HardwareSnapshot, LiquidctlClient, MockLiquidctlClient
 from .notifications import NotificationManager
-from .rgb import RgbChannelConfig, RgbLightingConfig, liquid_temp_to_hex_color
+from .rgb import (
+    DYNAMIC_THERMAL_MODES,
+    RGB_PRESETS,
+    RgbLightingConfig,
+    temp_to_hex_color,
+)
 from .safety import (
     BLIND_FLIGHT_ERROR_THRESHOLD,
     BLIND_FLIGHT_FAN_DUTY,
@@ -119,6 +125,7 @@ class CoolingDaemon:
             prewarn_liquid_temp_c=self.config.automation.prewarn_temp_c,
         )
         self.event_log = EventLog(max_entries=200)
+        self.app_sync_matcher = AppSyncMatcher(exit_cooldown_sec=20.0)
         self.game_detector = GameDetector(exit_cooldown_sec=30.0)
         self.turbo_timer = TurboTimer()
 
@@ -133,9 +140,10 @@ class CoolingDaemon:
         self._last_channel_duties: dict[str, int] = {}
         self._curve_flashed = False
         self._rgb_applied = False
-        self._last_thermal_rgb_bucket: Optional[float] = None
+        self._last_thermal_rgb_key: Optional[tuple[Optional[float], Optional[float], Optional[float]]] = None
         self._was_emergency = False
         self._was_turbo = False
+        self._was_app_sync_proc: str = ""
         self._was_game_mode = False
         self._was_night_mode = False
         self._identify_channel: Optional[str] = None
@@ -233,7 +241,7 @@ class CoolingDaemon:
         self._last_applied_fan_duty = None
         self._last_channel_duties.clear()
         self._rgb_applied = False
-        self._last_thermal_rgb_bucket = None
+        self._last_thermal_rgb_key = None
 
     def detect_suspend_resume(self, now_wall: Optional[float] = None, now_mono: Optional[float] = None) -> bool:
         """Detect suspend/hibernate resume via wall-clock or monotonic sleep jump."""
@@ -268,8 +276,20 @@ class CoolingDaemon:
         self.health_monitor.reset_transient_state()
         self.apply_hardware_curves()
 
-    def _effective_curves(self, game_active: bool, night_active: bool) -> tuple[str, list, list]:
-        """Resolve effective (profile_key, pump_curve, fan_curve) considering GameMode & NightMode."""
+    def _effective_curves(
+        self,
+        app_rule: Optional[AppSyncRule],
+        game_active: bool,
+        night_active: bool,
+    ) -> tuple[str, list, list]:
+        """Resolve effective (profile_key, pump_curve, fan_curve) considering App Sync, GameMode & NightMode."""
+        if app_rule is not None:
+            prof = app_rule.cooling_profile
+            if prof in BUILTIN_PROFILES:
+                return prof, BUILTIN_PROFILES[prof]["pump_curve"], BUILTIN_PROFILES[prof]["fan_curve"]
+            if prof in self.config.custom_profiles:
+                pdata = self.config.custom_profiles[prof]
+                return prof, pdata["pump_curve"], pdata["fan_curve"]
         if game_active:
             gp = self.config.automation.game_profile
             if gp in BUILTIN_PROFILES:
@@ -278,8 +298,17 @@ class CoolingDaemon:
             return "silent", BUILTIN_PROFILES["silent"]["pump_curve"], BUILTIN_PROFILES["silent"]["fan_curve"]
         return self.config.active_profile, self.config.pump_curve, self.config.fan_curve
 
-    def _effective_rgb(self, night_active: bool) -> RgbLightingConfig:
-        """Apply optional night dimming/off while keeping emergency red alert intact."""
+    def _effective_rgb(
+        self,
+        app_rule: Optional[AppSyncRule],
+        night_active: bool,
+    ) -> RgbLightingConfig:
+        """Apply App Sync RGB theme or Night dimming/off while keeping emergency red alert intact."""
+        if app_rule is not None and app_rule.rgb_preset in RGB_PRESETS:
+            rgb = copy.deepcopy(RGB_PRESETS[app_rule.rgb_preset][1].sanitized())
+            rgb.emergency_red_alert = self.config.rgb.emergency_red_alert
+            return rgb
+
         rgb = copy.deepcopy(self.config.rgb.sanitized())
         if not night_active:
             return rgb
@@ -329,48 +358,77 @@ class CoolingDaemon:
             if not fan_res.success:
                 LOGGER.warning("Kraken dahili fan eğrisi yazılamadı: %s", fan_res.message)
 
-    def _sync_rgb(self, rgb_cfg: RgbLightingConfig, liquid_temp: Optional[float], emergency: bool) -> None:
-        """Apply RGB lighting on startup/reload/resume, emergency red alert, or thermal shifts."""
+    def _sync_rgb(
+        self,
+        rgb_cfg: RgbLightingConfig,
+        liquid_temp: Optional[float],
+        cpu_temp: Optional[float],
+        gpu_temp: Optional[float],
+        emergency: bool,
+    ) -> None:
+        """Apply RGB lighting on startup/reload/resume, emergency red alert, or thermal shifts (liquid/CPU/GPU)."""
         if emergency:
             if not self._was_emergency and rgb_cfg.emergency_red_alert:
-                self.client.apply_rgb_lighting(rgb_cfg, liquid_temp_c=liquid_temp, emergency=True)
+                self.client.apply_rgb_lighting(
+                    rgb_cfg,
+                    liquid_temp_c=liquid_temp,
+                    cpu_temp_c=cpu_temp,
+                    gpu_temp_c=gpu_temp,
+                    emergency=True,
+                )
                 self._rgb_applied = False
-                self._last_thermal_rgb_bucket = None
+                self._last_thermal_rgb_key = None
             return
+
+        liq_b = round(liquid_temp * 2.0) / 2.0 if liquid_temp is not None else None
+        cpu_b = round(cpu_temp / 2.0) * 2.0 if cpu_temp is not None else None
+        gpu_b = round(gpu_temp / 2.0) * 2.0 if gpu_temp is not None else None
+        cur_key = (liq_b, cpu_b, gpu_b)
 
         if not self._rgb_applied:
-            self.client.apply_rgb_lighting(rgb_cfg, liquid_temp_c=liquid_temp, emergency=False)
+            self.client.apply_rgb_lighting(
+                rgb_cfg,
+                liquid_temp_c=liq_b,
+                cpu_temp_c=cpu_b,
+                gpu_temp_c=gpu_b,
+                emergency=False,
+            )
             self._rgb_applied = True
-            if liquid_temp is not None:
-                self._last_thermal_rgb_bucket = round(liquid_temp * 2.0) / 2.0
+            self._last_thermal_rgb_key = cur_key
             return
 
-        if rgb_cfg.has_dynamic_thermal_channel() and liquid_temp is not None:
-            bucket = round(liquid_temp * 2.0) / 2.0
-            if bucket != self._last_thermal_rgb_bucket:
-                old_hex = (
-                    liquid_temp_to_hex_color(self._last_thermal_rgb_bucket)
-                    if self._last_thermal_rgb_bucket is not None
-                    else None
-                )
-                new_hex = liquid_temp_to_hex_color(bucket)
-                self._last_thermal_rgb_bucket = bucket
-                if new_hex != old_hex:
-                    clean = rgb_cfg.sanitized()
-                    if clean.kraken_sync and clean.kraken_ring.mode == "liquid-temp":
-                        self.client.set_kraken_color("sync", clean.kraken_ring, liquid_temp_c=bucket)
-                    else:
-                        if clean.kraken_ring.mode == "liquid-temp":
-                            self.client.set_kraken_color("ring", clean.kraken_ring, liquid_temp_c=bucket)
-                        if clean.kraken_logo.mode == "liquid-temp":
-                            self.client.set_kraken_color("logo", clean.kraken_logo, liquid_temp_c=bucket)
-                    if clean.smart_sync and clean.smart_led1.mode == "liquid-temp":
-                        self.client.set_smart_device_color("sync", clean.smart_led1, liquid_temp_c=bucket)
-                    else:
-                        if clean.smart_led1.mode == "liquid-temp":
-                            self.client.set_smart_device_color("led1", clean.smart_led1, liquid_temp_c=bucket)
-                        if clean.smart_led2.mode == "liquid-temp":
-                            self.client.set_smart_device_color("led2", clean.smart_led2, liquid_temp_c=bucket)
+        if rgb_cfg.has_dynamic_thermal_channel() and cur_key != self._last_thermal_rgb_key:
+            prev = self._last_thermal_rgb_key or (None, None, None)
+            self._last_thermal_rgb_key = cur_key
+            clean = rgb_cfg.sanitized()
+
+            def _changed(mode: str, bright: int) -> bool:
+                if mode == "liquid-temp":
+                    return temp_to_hex_color(prev[0], "liquid", bright) != temp_to_hex_color(liq_b, "liquid", bright)
+                if mode == "cpu-temp":
+                    return temp_to_hex_color(prev[1], "cpu", bright) != temp_to_hex_color(cpu_b, "cpu", bright)
+                if mode == "gpu-temp":
+                    return temp_to_hex_color(prev[2], "gpu", bright) != temp_to_hex_color(gpu_b, "gpu", bright)
+                return False
+
+            kw = dict(liquid_temp_c=liq_b, cpu_temp_c=cpu_b, gpu_temp_c=gpu_b)
+            if clean.kraken_sync and clean.kraken_ring.mode in DYNAMIC_THERMAL_MODES:
+                if _changed(clean.kraken_ring.mode, clean.kraken_ring.brightness):
+                    self.client.set_kraken_color("sync", clean.kraken_ring, **kw)
+            else:
+                if clean.kraken_ring.mode in DYNAMIC_THERMAL_MODES and _changed(clean.kraken_ring.mode, clean.kraken_ring.brightness):
+                    self.client.set_kraken_color("ring", clean.kraken_ring, **kw)
+                if clean.kraken_logo.mode in DYNAMIC_THERMAL_MODES and _changed(clean.kraken_logo.mode, clean.kraken_logo.brightness):
+                    self.client.set_kraken_color("logo", clean.kraken_logo, **kw)
+
+            if clean.smart_sync and clean.smart_led1.mode in DYNAMIC_THERMAL_MODES:
+                if _changed(clean.smart_led1.mode, clean.smart_led1.brightness):
+                    self.client.set_smart_device_color("sync", clean.smart_led1, **kw)
+            else:
+                if clean.smart_led1.mode in DYNAMIC_THERMAL_MODES and _changed(clean.smart_led1.mode, clean.smart_led1.brightness):
+                    self.client.set_smart_device_color("led1", clean.smart_led1, **kw)
+                if clean.smart_led2.mode in DYNAMIC_THERMAL_MODES and _changed(clean.smart_led2.mode, clean.smart_led2.brightness):
+                    self.client.set_smart_device_color("led2", clean.smart_led2, **kw)
 
     def _publish_state(
         self,
@@ -448,11 +506,30 @@ class CoolingDaemon:
         if self.detect_suspend_resume():
             self.handle_resume()
 
-        # Automation modes: GameMode, NightMode, Turbo %100
+        # Automation modes: App Sync (highest priority), GameMode, NightMode, Turbo %100
         auto = self.config.automation
         running_procs = self._read_processes() if self._read_processes is not None else None
+
+        matched_app_rule = self.app_sync_matcher.evaluate(
+            rules=auto.app_sync_rules,
+            running_processes=running_procs,
+        )
+        matched_app_proc = matched_app_rule.process_name if isinstance(matched_app_rule, AppSyncRule) else ""
+        if matched_app_proc != self._was_app_sync_proc:
+            self._was_app_sync_proc = matched_app_proc
+            self._invalidate_hardware_cache()
+            if isinstance(matched_app_rule, AppSyncRule):
+                self.event_log.add(
+                    "INFO",
+                    "appsync",
+                    f"App Sync aktif ({matched_app_rule.process_name}) -> profil={matched_app_rule.cooling_profile}"
+                    + (f", RGB={matched_app_rule.rgb_preset}" if matched_app_rule.rgb_preset else ""),
+                )
+            else:
+                self.event_log.add("INFO", "appsync", "App Sync sona erdi — varsayılan profile dönüldü.")
+
         game_active, game_name = self.game_detector.evaluate(
-            enabled=auto.game_mode_enabled,
+            enabled=auto.game_mode_enabled and matched_app_rule is None,
             watched_processes=auto.game_processes,
             running_processes=running_procs,
         )
@@ -470,9 +547,12 @@ class CoolingDaemon:
             else:
                 self.event_log.add("INFO", "gamemode", "Oyun kapandı — normal profile dönüldü.")
 
+        active_app_or_game = bool(matched_app_rule is not None or game_active)
+        active_app_label = matched_app_proc or game_name
+
         night_active = (
             auto.night_mode_enabled
-            and not game_active
+            and not active_app_or_game
             and is_in_night_window(auto.night_start_hour, auto.night_end_hour)
         )
         if night_active != self._was_night_mode:
@@ -485,8 +565,11 @@ class CoolingDaemon:
             )
 
         turbo_rem = self.turbo_timer.remaining_sec()
-        effective_profile, eff_pump_curve, eff_fan_curve = self._effective_curves(game_active, night_active)
-        eff_rgb = self._effective_rgb(night_active)
+        app_rule_typed = matched_app_rule if isinstance(matched_app_rule, AppSyncRule) else None
+        effective_profile, eff_pump_curve, eff_fan_curve = self._effective_curves(
+            app_rule_typed, game_active, night_active
+        )
+        eff_rgb = self._effective_rgb(app_rule_typed, night_active)
 
         sys_temps = self._read_sys_temps()
         snapshot = self.client.get_status()
@@ -648,7 +731,13 @@ class CoolingDaemon:
                 )
                 self.event_log.add("CRITICAL", "failsafe", f"ACİL %100: {emergency_reason}")
             self.client.apply_emergency_full_speed(has_kraken_direct_fan=has_kraken_fan)
-            self._sync_rgb(eff_rgb, liquid_temp=liquid_temp, emergency=True)
+            self._sync_rgb(
+                eff_rgb,
+                liquid_temp=liquid_temp,
+                cpu_temp=sys_temps.cpu_temp_c,
+                gpu_temp=sys_temps.gpu_temp_c,
+                emergency=True,
+            )
             self._was_emergency = True
             self._last_applied_fan_duty = MAX_DUTY
             self._last_channel_duties = {ch: MAX_DUTY for ch in SMART_FAN_CHANNELS}
@@ -677,8 +766,8 @@ class CoolingDaemon:
                 blind_flight_active=False,
                 target_pump_duty=MAX_DUTY,
                 target_fan_duty=MAX_DUTY,
-                game_mode_active=game_active,
-                active_game_name=game_name,
+                game_mode_active=active_app_or_game,
+                active_game_name=active_app_label,
                 night_mode_active=night_active,
                 turbo_remaining_sec=turbo_rem,
                 health=health,
@@ -710,7 +799,13 @@ class CoolingDaemon:
                 self._last_applied_fan_duty = MAX_DUTY
                 self._last_channel_duties = {ch: MAX_DUTY for ch in SMART_FAN_CHANNELS}
                 self._curve_flashed = False
-            self._sync_rgb(eff_rgb, liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp, emergency=False)
+            self._sync_rgb(
+                eff_rgb,
+                liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp,
+                cpu_temp=sys_temps.cpu_temp_c,
+                gpu_temp=sys_temps.gpu_temp_c,
+                emergency=False,
+            )
             return self._publish_state(
                 snapshot=snapshot,
                 sys_temps=sys_temps,
@@ -721,8 +816,8 @@ class CoolingDaemon:
                 blind_flight_active=False,
                 target_pump_duty=MAX_DUTY,
                 target_fan_duty=MAX_DUTY,
-                game_mode_active=game_active,
-                active_game_name=game_name,
+                game_mode_active=active_app_or_game,
+                active_game_name=active_app_label,
                 night_mode_active=night_active,
                 turbo_remaining_sec=turbo_rem,
                 health=health,
@@ -738,10 +833,16 @@ class CoolingDaemon:
                 has_kraken_direct_fan=has_kraken_fan,
                 pump_curve=eff_pump_curve,
                 fan_curve=eff_fan_curve,
-                force_curve_mode=game_active or night_active,
+                force_curve_mode=active_app_or_game or night_active,
             )
 
-        self._sync_rgb(eff_rgb, liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp, emergency=False)
+        self._sync_rgb(
+            eff_rgb,
+            liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp,
+            cpu_temp=sys_temps.cpu_temp_c,
+            gpu_temp=sys_temps.gpu_temp_c,
+            emergency=False,
+        )
 
         if snapshot.smart_device is not None:
             # Safe 5-second Fan Identification pulse (only outside emergency & turbo)
@@ -761,7 +862,7 @@ class CoolingDaemon:
                     self._last_applied_fan_duty = None
 
             if self._identify_channel is None:
-                if self.config.smart_device_per_channel and not game_active:
+                if self.config.smart_device_per_channel and not active_app_or_game:
                     applied_vals: list[int] = []
                     for ch in SMART_FAN_CHANNELS:
                         ch_cfg = self.config.fan_channels[ch]
@@ -815,8 +916,8 @@ class CoolingDaemon:
             blind_flight_active=False,
             target_pump_duty=pump_duty,
             target_fan_duty=self._last_applied_fan_duty if self._last_applied_fan_duty is not None else fan_duty,
-            game_mode_active=game_active,
-            active_game_name=game_name,
+            game_mode_active=active_app_or_game,
+            active_game_name=active_app_label,
             night_mode_active=night_active,
             turbo_remaining_sec=0,
             health=health,

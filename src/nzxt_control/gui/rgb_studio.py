@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
 )
 
 from ..rgb import (
+    DYNAMIC_THERMAL_MODES,
+    KRAKEN_MAX_SUPER_FIXED_LEDS,
     KRAKEN_ONLY_MODES,
     RGB_DIRECTIONS,
     RGB_MODES,
@@ -32,9 +34,12 @@ from ..rgb import (
     RGB_SPEEDS,
     RgbChannelConfig,
     RgbLightingConfig,
-    liquid_temp_to_hex_color,
+    SMART_MAX_SUPER_FIXED_LEDS,
+    build_gradient_colors,
+    build_rainbow_colors,
     normalize_hex_color,
     scale_hex_brightness,
+    temp_to_hex_color,
 )
 
 QUICK_SWATCHES = (
@@ -52,12 +57,18 @@ QUICK_SWATCHES = (
 def _preview_colors_for_channel(
     ch: RgbChannelConfig,
     liquid_temp_c: Optional[float],
+    cpu_temp_c: Optional[float],
+    gpu_temp_c: Optional[float],
     enabled: bool,
 ) -> List[QColor]:
     if not enabled or ch.mode == "off":
         return [QColor("#1e293b")]
     if ch.mode == "liquid-temp":
-        return [QColor("#" + liquid_temp_to_hex_color(liquid_temp_c, ch.brightness))]
+        return [QColor("#" + temp_to_hex_color(liquid_temp_c, "liquid", ch.brightness))]
+    if ch.mode == "cpu-temp":
+        return [QColor("#" + temp_to_hex_color(cpu_temp_c, "cpu", ch.brightness))]
+    if ch.mode == "gpu-temp":
+        return [QColor("#" + temp_to_hex_color(gpu_temp_c, "gpu", ch.brightness))]
     if ch.mode in ("spectrum-wave", "rainbow-flow", "super-rainbow", "rainbow-pulse"):
         rainbow = ["ff0055", "f97316", "eab308", "10b981", "00d4ff", "6366f1", "a855f7"]
         return [QColor("#" + scale_hex_brightness(c, ch.brightness)) for c in rainbow]
@@ -74,6 +85,8 @@ class RgbPreviewWidget(QWidget):
         super().__init__(parent)
         self._rgb = RgbLightingConfig()
         self._liquid_temp: Optional[float] = 32.0
+        self._cpu_temp: Optional[float] = 52.0
+        self._gpu_temp: Optional[float] = 55.0
         self._phase: float = 0.0
         self.setMinimumHeight(138)
         self.setMaximumHeight(150)
@@ -83,9 +96,19 @@ class RgbPreviewWidget(QWidget):
         self._anim_timer.timeout.connect(self._tick_anim)
         self._anim_timer.start()
 
-    def set_state(self, rgb: RgbLightingConfig, liquid_temp: Optional[float]) -> None:
+    def set_state(
+        self,
+        rgb: RgbLightingConfig,
+        liquid_temp: Optional[float],
+        cpu_temp: Optional[float] = None,
+        gpu_temp: Optional[float] = None,
+    ) -> None:
         self._rgb = copy.deepcopy(rgb.sanitized())
         self._liquid_temp = liquid_temp
+        if cpu_temp is not None:
+            self._cpu_temp = cpu_temp
+        if gpu_temp is not None:
+            self._gpu_temp = gpu_temp
         self.update()
 
     def _tick_anim(self) -> None:
@@ -119,7 +142,9 @@ class RgbPreviewWidget(QWidget):
         painter.setPen(QPen(QColor("#262b35"), 1.5))
         painter.drawEllipse(QPointF(cx, cy), radius + 7, radius + 7)
 
-        ring_colors = _preview_colors_for_channel(ring_cfg, self._liquid_temp, enabled)
+        ring_colors = _preview_colors_for_channel(
+            ring_cfg, self._liquid_temp, self._cpu_temp, self._gpu_temp, enabled
+        )
         pulse_alpha = 1.0
         if enabled and ring_cfg.mode in ("breathing", "super-breathing", "pulse", "rainbow-pulse"):
             pulse_alpha = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(self._phase * 1.4))
@@ -145,7 +170,9 @@ class RgbPreviewWidget(QWidget):
         painter.drawEllipse(QPointF(cx, cy), radius - 9, radius - 9)
 
         # Logo text in center
-        logo_colors = _preview_colors_for_channel(logo_cfg, self._liquid_temp, enabled)
+        logo_colors = _preview_colors_for_channel(
+            logo_cfg, self._liquid_temp, self._cpu_temp, self._gpu_temp, enabled
+        )
         logo_c = QColor(logo_colors[0])
         if enabled and logo_cfg.mode in ("breathing", "super-breathing", "pulse"):
             logo_c.setAlphaF(0.4 + 0.6 * (0.5 + 0.5 * math.sin(self._phase * 1.4)))
@@ -195,7 +222,24 @@ class RgbPreviewWidget(QWidget):
             title,
         )
 
-        colors = _preview_colors_for_channel(ch, self._liquid_temp, enabled)
+        colors = _preview_colors_for_channel(
+            ch, self._liquid_temp, self._cpu_temp, self._gpu_temp, enabled
+        )
+        if ch.mode == "super-fixed" and len(colors) > 1:
+            painter.setBrush(QBrush(QColor("#0f1217")))
+            painter.setPen(QPen(QColor("#2c323e"), 1))
+            painter.drawRoundedRect(strip_rect, 5, 5)
+            pad = 4.0
+            cell_w = (strip_rect.width() - pad * 2) / len(colors)
+            for idx, col in enumerate(colors):
+                r = QRectF(
+                    strip_rect.left() + pad + idx * cell_w + 0.6,
+                    strip_rect.top() + 4,
+                    max(2.0, cell_w - 1.2),
+                    strip_rect.height() - 8,
+                )
+                painter.fillRect(r, col)
+            return
         shift = (self._phase / (2.0 * math.pi)) * strip_rect.width()
         if ch.direction == "backward":
             shift = -shift
@@ -238,10 +282,14 @@ class RgbStudioWidget(QWidget):
         super().__init__(parent)
         self._rgb = RgbLightingConfig()
         self._liquid_temp: Optional[float] = 32.0
+        self._cpu_temp: Optional[float] = 52.0
+        self._gpu_temp: Optional[float] = 55.0
         self._selected_channel: str = "kraken_ring"
+        self._brush_color: str = "4f8cff"
         self._suppress = False
         self._channel_buttons: Dict[str, QPushButton] = {}
         self._color_buttons: List[QPushButton] = []
+        self._led_buttons: List[QPushButton] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 6, 0, 0)
@@ -391,6 +439,47 @@ class RgbStudioWidget(QWidget):
         self.palette_row.setSpacing(6)
         e_layout.addLayout(self.palette_row)
 
+        # Dedicated Per-LED Painter (shown automatically when mode == "super-fixed", up to 40 LEDs)
+        self.per_led_panel = QFrame()
+        self.per_led_panel.setObjectName("subCard")
+        pl_layout = QVBoxLayout(self.per_led_panel)
+        pl_layout.setContentsMargins(8, 8, 8, 8)
+        pl_layout.setSpacing(6)
+
+        pl_bar = QHBoxLayout()
+        pl_bar.setSpacing(6)
+        pl_bar.addWidget(QLabel("LED Sayısı:"))
+        self.led_count_combo = QComboBox()
+        self.led_count_combo.currentIndexChanged.connect(self._on_led_count_changed)
+        pl_bar.addWidget(self.led_count_combo)
+
+        self.brush_btn = QPushButton("Fırça")
+        self.brush_btn.setFixedHeight(24)
+        self.brush_btn.clicked.connect(self._pick_brush_color)
+        pl_bar.addWidget(self.brush_btn)
+
+        fill_btn = QPushButton("Tümünü Boya")
+        fill_btn.setObjectName("miniButton")
+        fill_btn.clicked.connect(self._fill_all_leds)
+        grad_btn = QPushButton("Gradyan")
+        grad_btn.setObjectName("miniButton")
+        grad_btn.clicked.connect(self._fill_gradient_leds)
+        rain_btn = QPushButton("Gökkuşağı")
+        rain_btn.setObjectName("miniButton")
+        rain_btn.clicked.connect(self._fill_rainbow_leds)
+        pl_bar.addWidget(fill_btn)
+        pl_bar.addWidget(grad_btn)
+        pl_bar.addWidget(rain_btn)
+        pl_bar.addStretch()
+        pl_layout.addLayout(pl_bar)
+
+        self.led_grid = QGridLayout()
+        self.led_grid.setSpacing(4)
+        pl_layout.addLayout(self.led_grid)
+        self.per_led_panel.setVisible(False)
+        e_layout.addWidget(self.per_led_panel)
+        self._update_brush_button()
+
         # Quick accent swatches
         quick_row = QHBoxLayout()
         quick_row.setSpacing(5)
@@ -474,27 +563,133 @@ class RgbStudioWidget(QWidget):
             self._rebuild_palette_swatches(ch)
         finally:
             self._suppress = False
-        self.preview.set_state(self._rgb, self._liquid_temp)
+        self.preview.set_state(self._rgb, self._liquid_temp, self._cpu_temp, self._gpu_temp)
 
     def _refresh_mode_constraints(self, ch: RgbChannelConfig) -> None:
         spec = RGB_MODE_MAP[ch.mode]
+        is_kraken = self._is_kraken_channel(self._selected_channel)
+        is_per_led = ch.mode == "super-fixed"
+        max_c = (KRAKEN_MAX_SUPER_FIXED_LEDS if is_kraken else SMART_MAX_SUPER_FIXED_LEDS) if is_per_led else spec.max_colors
+
         self.speed_combo.setEnabled(spec.supports_speed)
         self.dir_combo.setEnabled(spec.supports_direction)
         self.brightness_slider.setEnabled(ch.mode != "off")
+        self.per_led_panel.setVisible(is_per_led)
 
-        if spec.max_colors == 0:
-            if ch.mode == "liquid-temp":
-                self.palette_info_lbl.setText("Canlı Renk: Sıvı sıcaklığına göre otomatik hesaplanır (25°C→40°C)")
+        if is_per_led:
+            self.palette_info_lbl.setText(
+                f"Tekil LED Boyama ({len(ch.colors)}/{max_c} LED — fırça rengini seçip LED kutularına tıkla):"
+            )
+            self.add_color_btn.setEnabled(False)
+            self.remove_color_btn.setEnabled(False)
+            self._rebuild_per_led_grid(ch, max_c)
+        elif max_c == 0:
+            if ch.mode in DYNAMIC_THERMAL_MODES:
+                src_map = {"liquid-temp": "Sıvı", "cpu-temp": "CPU", "gpu-temp": "GPU"}
+                self.palette_info_lbl.setText(
+                    f"Canlı Termal Renk: {src_map.get(ch.mode, 'Sıvı')} sıcaklığına göre otomatik hesaplanır."
+                )
             else:
-                self.palette_info_lbl.setText("Bu efekt kendi gökkuşağı/donanım renklerini kullanır.")
+                self.palette_info_lbl.setText("Bu efekt kendi donanım/gökkuşağı renklerini kullanır.")
             self.add_color_btn.setEnabled(False)
             self.remove_color_btn.setEnabled(False)
         else:
             self.palette_info_lbl.setText(
-                f"Renk Paleti ({len(ch.colors)}/{spec.max_colors} renk — değiştirmek için kutuya tıkla):"
+                f"Renk Paleti ({len(ch.colors)}/{max_c} renk — değiştirmek için kutuya tıkla):"
             )
-            self.add_color_btn.setEnabled(len(ch.colors) < spec.max_colors)
+            self.add_color_btn.setEnabled(len(ch.colors) < max_c)
             self.remove_color_btn.setEnabled(len(ch.colors) > spec.min_colors)
+
+    def _update_brush_button(self) -> None:
+        col = QColor("#" + self._brush_color)
+        luma = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()
+        fg = "#0f172a" if luma > 145 else "#f8fafc"
+        self.brush_btn.setText(f"Fırça #{self._brush_color.upper()}")
+        self.brush_btn.setStyleSheet(
+            f"background-color: #{self._brush_color}; color: {fg}; border: 1px solid #3a4252; "
+            "border-radius: 4px; font-size: 11px; font-weight: 600; padding: 2px 8px;"
+        )
+
+    def _pick_brush_color(self) -> None:
+        chosen = QColorDialog.getColor(QColor("#" + self._brush_color), self, "LED Fırça Rengi Seç")
+        if chosen.isValid():
+            self._brush_color = normalize_hex_color(chosen.name())
+            self._update_brush_button()
+
+    def _rebuild_per_led_grid(self, ch: RgbChannelConfig, max_leds: int) -> None:
+        # Populate valid LED count presets (8 for Kraken; 8..40 for Smart Device V2)
+        options = [8] if max_leds <= 8 else [8, 10, 16, 20, 30, 40]
+        cur_len = len(ch.colors)
+        if cur_len not in options:
+            target_len = min(options, key=lambda n: abs(n - max(8, cur_len)))
+            while len(ch.colors) < target_len:
+                ch.colors.append(ch.colors[-1] if ch.colors else self._brush_color)
+            ch.colors = ch.colors[:target_len]
+            cur_len = target_len
+
+        self.led_count_combo.blockSignals(True)
+        self.led_count_combo.clear()
+        for opt in options:
+            self.led_count_combo.addItem(f"{opt} LED", opt)
+        idx = self.led_count_combo.findData(cur_len)
+        self.led_count_combo.setCurrentIndex(max(0, idx))
+        self.led_count_combo.blockSignals(False)
+
+        while self.led_grid.count():
+            item = self.led_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._led_buttons.clear()
+
+        cols = 8 if cur_len == 8 else 10
+        for i, hx in enumerate(ch.colors):
+            btn = QPushButton(str(i + 1))
+            btn.setFixedSize(26, 24)
+            col = QColor("#" + hx)
+            luma = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()
+            fg = "#0f172a" if luma > 145 else "#f8fafc"
+            btn.setStyleSheet(
+                f"background-color: #{hx}; color: {fg}; border: 1px solid #2d333f; "
+                "border-radius: 3px; font-size: 10px; font-weight: 600; padding: 0;"
+            )
+            btn.setToolTip(f"LED {i + 1}: #{hx.upper()} (tıklayıp boya)")
+            btn.clicked.connect(lambda _c, led_idx=i: self._paint_single_led(led_idx))
+            self._led_buttons.append(btn)
+            self.led_grid.addWidget(btn, i // cols, i % cols)
+
+    def _on_led_count_changed(self) -> None:
+        if self._suppress:
+            return
+        ch = self._current_channel_cfg()
+        target = int(self.led_count_combo.currentData() or 8)
+        while len(ch.colors) < target:
+            ch.colors.append(ch.colors[-1] if ch.colors else self._brush_color)
+        ch.colors = ch.colors[:target]
+        self._load_channel_into_editor()
+
+    def _paint_single_led(self, idx: int) -> None:
+        ch = self._current_channel_cfg()
+        if idx < len(ch.colors):
+            ch.colors[idx] = self._brush_color
+            self._load_channel_into_editor()
+
+    def _fill_all_leds(self) -> None:
+        ch = self._current_channel_cfg()
+        ch.colors = [self._brush_color for _ in range(max(1, len(ch.colors)))]
+        self._load_channel_into_editor()
+
+    def _fill_gradient_leds(self) -> None:
+        ch = self._current_channel_cfg()
+        start_c = ch.colors[0] if ch.colors else "00d4ff"
+        end_c = self._brush_color if self._brush_color != start_c else "7c3aed"
+        ch.colors = build_gradient_colors(start_c, end_c, max(1, len(ch.colors)))
+        self._load_channel_into_editor()
+
+    def _fill_rainbow_leds(self) -> None:
+        ch = self._current_channel_cfg()
+        ch.colors = build_rainbow_colors(max(1, len(ch.colors)))
+        self._load_channel_into_editor()
 
     def _rebuild_palette_swatches(self, ch: RgbChannelConfig) -> None:
         while self.palette_row.count():
@@ -504,8 +699,8 @@ class RgbStudioWidget(QWidget):
                 w.deleteLater()
         self._color_buttons.clear()
 
-        if not ch.colors:
-            placeholder = QLabel("—")
+        if not ch.colors or ch.mode == "super-fixed":
+            placeholder = QLabel("—" if not ch.colors else "Yukarıdaki tekil LED kutularından boyayın.")
             placeholder.setObjectName("mutedLabel")
             self.palette_row.addWidget(placeholder)
             self.palette_row.addStretch()
@@ -538,10 +733,13 @@ class RgbStudioWidget(QWidget):
             self._load_channel_into_editor()
 
     def _apply_quick_swatch(self, hex_color: str) -> None:
+        self._brush_color = hex_color
+        self._update_brush_button()
         ch = self._current_channel_cfg()
+        if ch.mode == "super-fixed":
+            return
         spec = RGB_MODE_MAP[ch.mode]
         if spec.max_colors == 0:
-            # Switch smoothly to fixed mode with the selected quick color
             ch.mode = "fixed"
             ch.colors = [hex_color]
         else:
@@ -628,6 +826,18 @@ class RgbStudioWidget(QWidget):
     def to_rgb_config(self) -> RgbLightingConfig:
         return copy.deepcopy(self._rgb.sanitized())
 
+    def set_live_temps(
+        self,
+        liquid_temp: Optional[float],
+        cpu_temp: Optional[float] = None,
+        gpu_temp: Optional[float] = None,
+    ) -> None:
+        self._liquid_temp = liquid_temp
+        if cpu_temp is not None:
+            self._cpu_temp = cpu_temp
+        if gpu_temp is not None:
+            self._gpu_temp = gpu_temp
+        self.preview.set_state(self._rgb, liquid_temp, self._cpu_temp, self._gpu_temp)
+
     def set_live_liquid_temp(self, temp_c: Optional[float]) -> None:
-        self._liquid_temp = temp_c
-        self.preview.set_state(self._rgb, temp_c)
+        self.set_live_temps(temp_c)

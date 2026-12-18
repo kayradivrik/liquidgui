@@ -12,6 +12,7 @@ from nzxt_control.automation import GameDetector, TurboTimer, is_in_night_window
 from nzxt_control.autostart import is_autostart_enabled, set_autostart_enabled
 from nzxt_control.cli import build_waybar_payload, generate_support_bundle
 from nzxt_control.config import (
+    AppSyncRule,
     ControlConfig,
     export_config_file,
     import_config_file,
@@ -244,6 +245,40 @@ class TestAdvancedFeatures(unittest.TestCase):
             self.assertEqual(client._channel_duties["fan2"], 85)
             self.assertEqual(client._channel_duties["fan1"], 40)
             self.assertEqual(client._channel_duties["fan3"], 40)
+
+    def test_app_sync_per_application_cooling_and_rgb_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+
+            cfg = ControlConfig()
+            cfg.apply_profile("silent")
+            cfg.automation.app_sync_rules = [
+                AppSyncRule(process_name="blender", cooling_profile="performance", rgb_preset="crimson")
+            ]
+            save_config(cfg, cfg_path)
+
+            client = MockLiquidctlClient()
+            client.set_simulated_liquid_temp(30.0)
+
+            daemon = CoolingDaemon(
+                config_path=cfg_path,
+                state_path=state_path,
+                client=client,
+                initialize_on_start=False,
+                notifications=MagicMock(),
+                sys_temps_reader=lambda: SystemTemps(cpu_temp_c=72.0, gpu_temp_c=65.0),
+                kernel_warnings_reader=lambda: [],
+                process_list_reader=lambda: ["bash", "blender"],
+            )
+
+            st = daemon.tick()
+            self.assertTrue(st.game_mode_active)
+            self.assertEqual(st.active_game_name, "blender")
+            self.assertEqual(st.active_profile, "performance")
+            # Performance at 30°C = 65% fan, and crimson RGB preset applied (tai-chi on Kraken ring)
+            self.assertEqual(client._fan_duty, 65)
+            self.assertIn("tai-chi", client._applied_rgb["kraken:ring"])
 
 
 if __name__ == "__main__":

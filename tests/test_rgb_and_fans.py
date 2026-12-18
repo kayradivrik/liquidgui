@@ -11,8 +11,11 @@ from nzxt_control.rgb import (
     RGB_PRESETS,
     RgbChannelConfig,
     RgbLightingConfig,
+    build_gradient_colors,
+    build_rainbow_colors,
     liquid_temp_to_hex_color,
     scale_hex_brightness,
+    temp_to_hex_color,
 )
 from nzxt_control.safety import MAX_DUTY, MIN_FAN_DUTY, MIN_PUMP_DUTY
 from nzxt_control.sensors import SystemTemps
@@ -178,6 +181,36 @@ class TestRgbAndPerChannelFans(unittest.TestCase):
             daemon.tick()
             # Hardware firmware curve must hold 55% up to 38°C AND enforce 100% at 40°C
             self.assertEqual(client._pump_curve, [(20, 55), (38, 55), (40, 100)])
+
+    def test_40_led_per_led_and_cpu_gpu_thermal_rgb(self) -> None:
+        # Smart Device V2 supports up to 40 individual LED colors; Kraken Ring caps at 8
+        grad40 = build_gradient_colors("00d4ff", "ff0088", 40)
+        self.assertEqual(len(grad40), 40)
+        self.assertEqual(grad40[0], "00d4ff")
+        self.assertEqual(grad40[-1], "ff0088")
+
+        rain16 = build_rainbow_colors(16)
+        self.assertEqual(len(rain16), 16)
+
+        smart_ch = RgbChannelConfig(mode="super-fixed", colors=grad40).sanitized(allow_kraken_only=False)
+        kraken_ch = RgbChannelConfig(mode="super-fixed", colors=grad40).sanitized(allow_kraken_only=True)
+        self.assertEqual(len(smart_ch.colors), 40)
+        self.assertEqual(len(kraken_ch.colors), 8)
+
+        # CPU and GPU thermal color ranges
+        self.assertEqual(temp_to_hex_color(40.0, "cpu"), "00d4ff")
+        self.assertEqual(temp_to_hex_color(85.0, "cpu"), "ff1100")
+        self.assertEqual(temp_to_hex_color(83.0, "gpu"), "ff1100")
+
+        client = LiquidctlClient(binary="liquidctl")
+        args_cpu = client._build_color_args(
+            "Kraken", "ring", RgbChannelConfig(mode="cpu-temp"), cpu_temp_c=85.0, allow_kraken_only=True
+        )
+        args_gpu = client._build_color_args(
+            "Smart Device V2", "led1", RgbChannelConfig(mode="gpu-temp"), gpu_temp_c=40.0, allow_kraken_only=False
+        )
+        self.assertEqual(args_cpu, ["--match", "Kraken", "set", "ring", "color", "fixed", "ff1100"])
+        self.assertEqual(args_gpu, ["--match", "Smart Device V2", "set", "led1", "color", "fixed", "00d4ff"])
 
 
 if __name__ == "__main__":

@@ -114,6 +114,47 @@ class GameDetector:
         return False, ""
 
 
+class AppSyncMatcher:
+    """Matches per-application cooling + RGB rules with exit cooldown to avoid flapping."""
+
+    def __init__(self, exit_cooldown_sec: float = 20.0) -> None:
+        self.exit_cooldown_sec = exit_cooldown_sec
+        self.active_rule: Optional[object] = None
+        self._last_seen_time: float = 0.0
+
+    def evaluate(
+        self,
+        rules: Sequence[object],
+        running_processes: Optional[Iterable[str]] = None,
+        now: Optional[float] = None,
+    ) -> Optional[object]:
+        if not rules:
+            self.active_rule = None
+            return None
+
+        ts = time.monotonic() if now is None else now
+        running = (
+            {p.strip().lower() for p in running_processes if p}
+            if running_processes is not None
+            else list_running_process_names()
+        )
+
+        for rule in rules:
+            if not getattr(rule, "enabled", True):
+                continue
+            proc = str(getattr(rule, "process_name", "")).strip().lower()
+            if proc and proc in running:
+                self.active_rule = rule
+                self._last_seen_time = ts
+                return rule
+
+        if self.active_rule is not None and (ts - self._last_seen_time) < self.exit_cooldown_sec:
+            return self.active_rule
+
+        self.active_rule = None
+        return None
+
+
 def is_in_night_window(
     start_hour: int,
     end_hour: int,

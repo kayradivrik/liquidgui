@@ -6,7 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from nzxt_control.sensors import read_cpu_temp_hwmon, read_gpu_temp_hwmon, read_gpu_temperature
+from nzxt_control.sensors import (
+    read_cpu_temp_hwmon,
+    read_gpu_temp_hwmon,
+    read_gpu_temperature,
+    read_system_specs,
+    read_system_temps,
+)
 
 
 class TestSensors(unittest.TestCase):
@@ -67,6 +73,31 @@ class TestSensors(unittest.TestCase):
             self.assertEqual(temp, 61.5)
             self.assertIn("amdgpu", name)
             self.assertIsNone(err)
+
+    def test_extended_pc_monitoring_and_specs(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=["nvidia-smi"],
+            returncode=0,
+            stdout="NVIDIA GeForce RTX 4080, 52, 64, 2520, 215.4, 6144, 16384\n",
+            stderr="",
+        )
+        with patch("shutil.which", return_value="/usr/bin/nvidia-smi"), patch(
+            "subprocess.run", return_value=completed
+        ):
+            st = read_system_temps()
+
+        self.assertEqual(st.gpu_temp_c, 52.0)
+        self.assertEqual(st.gpu_usage_pct, 64.0)
+        self.assertEqual(st.gpu_freq_mhz, 2520)
+        self.assertEqual(st.gpu_power_w, 215.4)
+        self.assertEqual(st.gpu_vram_used_mb, 6144)
+        self.assertEqual(st.gpu_vram_total_mb, 16384)
+        self.assertIsNotNone(st.ram_total_gb)
+        self.assertIsNotNone(st.disk_total_gb)
+
+        specs = read_system_specs(gpu_name_hint=st.gpu_name)
+        self.assertEqual(specs.gpu_name, "NVIDIA GeForce RTX 4080")
+        self.assertGreater(specs.cpu_cores, 0)
 
 
 if __name__ == "__main__":
