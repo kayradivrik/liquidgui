@@ -73,31 +73,44 @@ class _ChannelCard(QFrame):
         self.duty_bar.setRange(0, 100)
         self.duty_bar.setValue(0)
         self.duty_bar.setTextVisible(False)
-        self.duty_bar.setFixedHeight(6)
+        self.duty_bar.setFixedHeight(4)
         layout.addWidget(self.duty_bar)
 
-        # Row 3: Mode + Source selector + slider + spinbox
+        # Row 3: Connected Segmented Mode (Eğri | Sabit) + Source + Slider + Spinbox
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
 
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Eğri (+Ofset)", "curve")
-        self.mode_combo.addItem("Sabit (%)", "fixed")
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        seg_box = QHBoxLayout()
+        seg_box.setSpacing(0)
+        self.mode_curve_btn = QPushButton("Eğri")
+        self.mode_curve_btn.setCheckable(True)
+        self.mode_curve_btn.setObjectName("segLeft")
+        self.mode_curve_btn.setFixedWidth(54)
+        self.mode_fixed_btn = QPushButton("Sabit")
+        self.mode_fixed_btn.setCheckable(True)
+        self.mode_fixed_btn.setObjectName("segRight")
+        self.mode_fixed_btn.setFixedWidth(54)
+        self.mode_curve_btn.clicked.connect(lambda: self._select_mode("curve"))
+        self.mode_fixed_btn.clicked.connect(lambda: self._select_mode("fixed"))
+        seg_box.addWidget(self.mode_curve_btn)
+        seg_box.addWidget(self.mode_fixed_btn)
+        self._current_mode = "curve"
 
         self.source_combo = QComboBox()
         self.source_combo.addItem("Sıvı", "liquid")
         self.source_combo.addItem("GPU", "gpu")
         self.source_combo.addItem("CPU", "cpu")
+        self.source_combo.setFixedWidth(68)
         self.source_combo.setToolTip("Eğri modunda bu fan kanalının takip edeceği sıcaklık sensörü")
         self.source_combo.currentIndexChanged.connect(lambda _i: self._emit_change())
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.spin = QSpinBox()
+        self.spin.setFixedWidth(74)
         self.slider.valueChanged.connect(self._on_slider_changed)
         self.spin.valueChanged.connect(self._on_spin_changed)
 
-        ctrl.addWidget(self.mode_combo)
+        ctrl.addLayout(seg_box)
         ctrl.addWidget(self.source_combo)
         ctrl.addWidget(self.slider, stretch=1)
         ctrl.addWidget(self.spin)
@@ -108,7 +121,10 @@ class _ChannelCard(QFrame):
     def _apply_mode_ranges(self, mode: str) -> None:
         self._suppress = True
         try:
-            self.source_combo.setEnabled(mode == "curve")
+            self._current_mode = mode
+            self.mode_curve_btn.setChecked(mode == "curve")
+            self.mode_fixed_btn.setChecked(mode == "fixed")
+            self.source_combo.setEnabled(mode == "curve" and self.mode_curve_btn.isEnabled())
             if mode == "fixed":
                 self.slider.setRange(MIN_FAN_DUTY, MAX_DUTY)
                 self.spin.setRange(MIN_FAN_DUTY, MAX_DUTY)
@@ -123,13 +139,12 @@ class _ChannelCard(QFrame):
             self._suppress = False
 
     def _update_offset_prefix(self, val: int) -> None:
-        if self.mode_combo.currentData() == "curve":
+        if self._current_mode == "curve":
             self.spin.setPrefix("+" if val > 0 else "")
 
-    def _on_mode_changed(self) -> None:
+    def _select_mode(self, mode: str) -> None:
         if self._suppress:
             return
-        mode = str(self.mode_combo.currentData())
         self._apply_mode_ranges(mode)
         default_val = 50 if mode == "fixed" else 0
         self._suppress = True
@@ -165,8 +180,6 @@ class _ChannelCard(QFrame):
         self._suppress = True
         try:
             self.label_edit.setText(cfg.label)
-            idx = self.mode_combo.findData(cfg.mode)
-            self.mode_combo.setCurrentIndex(max(0, idx))
             src_idx = self.source_combo.findData(cfg.temp_source)
             self.source_combo.setCurrentIndex(max(0, src_idx))
             self._apply_mode_ranges(cfg.mode)
@@ -178,7 +191,7 @@ class _ChannelCard(QFrame):
             self._suppress = False
 
     def to_config(self) -> FanChannelConfig:
-        mode = str(self.mode_combo.currentData())
+        mode = self._current_mode
         src = str(self.source_combo.currentData())
         val = self.spin.value()
         return FanChannelConfig(
@@ -241,25 +254,35 @@ class FanStudioWidget(QWidget):
         self.pump_bar.setObjectName("pumpBar")
         self.pump_bar.setRange(0, 100)
         self.pump_bar.setTextVisible(False)
-        self.pump_bar.setFixedHeight(6)
+        self.pump_bar.setFixedHeight(4)
         p_layout.addWidget(self.pump_bar)
 
         p_ctrl = QHBoxLayout()
         p_ctrl.setSpacing(8)
-        self.pump_mode_combo = QComboBox()
-        self.pump_mode_combo.addItem("Sıvı Eğrisi (Donanım — Önerilen)", "curve")
-        self.pump_mode_combo.addItem("Sabit Hız (Min %40)", "fixed")
-        self.pump_mode_combo.currentIndexChanged.connect(self._on_pump_mode_changed)
+        p_seg = QHBoxLayout()
+        p_seg.setSpacing(0)
+        self.pump_curve_btn = QPushButton("Sıvı Eğrisi")
+        self.pump_curve_btn.setCheckable(True)
+        self.pump_curve_btn.setObjectName("segLeft")
+        self.pump_fixed_btn = QPushButton("Sabit (Min %40)")
+        self.pump_fixed_btn.setCheckable(True)
+        self.pump_fixed_btn.setObjectName("segRight")
+        self.pump_curve_btn.clicked.connect(lambda: self._set_pump_mode("curve"))
+        self.pump_fixed_btn.clicked.connect(lambda: self._set_pump_mode("fixed"))
+        p_seg.addWidget(self.pump_curve_btn)
+        p_seg.addWidget(self.pump_fixed_btn)
+        self._pump_mode = "curve"
 
         self.pump_slider = QSlider(Qt.Orientation.Horizontal)
         self.pump_slider.setRange(MIN_PUMP_DUTY, MAX_DUTY)
         self.pump_spin = QSpinBox()
+        self.pump_spin.setFixedWidth(74)
         self.pump_spin.setRange(MIN_PUMP_DUTY, MAX_DUTY)
         self.pump_spin.setSuffix(" %")
         self.pump_slider.valueChanged.connect(self._on_pump_slider)
         self.pump_spin.valueChanged.connect(self._on_pump_spin)
 
-        p_ctrl.addWidget(self.pump_mode_combo)
+        p_ctrl.addLayout(p_seg)
         p_ctrl.addWidget(self.pump_slider, stretch=1)
         p_ctrl.addWidget(self.pump_spin)
         p_layout.addLayout(p_ctrl)
@@ -300,14 +323,20 @@ class FanStudioWidget(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, stretch=1)
 
-        # Apply button
+        # Apply button (clean right-aligned CTA)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
         self.apply_btn = QPushButton("Fan ve Pompa Ayarlarını Uygula ve Kaydet")
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self.apply_requested.emit)
-        outer.addWidget(self.apply_btn)
+        btn_row.addWidget(self.apply_btn)
+        outer.addLayout(btn_row)
 
-    def _on_pump_mode_changed(self) -> None:
-        is_fixed = self.pump_mode_combo.currentData() == "fixed"
+    def _set_pump_mode(self, mode: str) -> None:
+        self._pump_mode = mode
+        self.pump_curve_btn.setChecked(mode == "curve")
+        self.pump_fixed_btn.setChecked(mode == "fixed")
+        is_fixed = mode == "fixed"
         self.pump_slider.setEnabled(is_fixed)
         self.pump_spin.setEnabled(is_fixed)
 
@@ -328,30 +357,28 @@ class FanStudioWidget(QWidget):
         # Keep Identify buttons clickable even in sync mode so users can locate physical fans!
         for card in self._cards.values():
             card.label_edit.setEnabled(checked)
-            card.mode_combo.setEnabled(checked)
-            card.source_combo.setEnabled(checked and card.mode_combo.currentData() == "curve")
+            card.mode_curve_btn.setEnabled(checked)
+            card.mode_fixed_btn.setEnabled(checked)
+            card.source_combo.setEnabled(checked and card._current_mode == "curve")
             card.slider.setEnabled(checked)
             card.spin.setEnabled(checked)
 
     def load_from_config(self, cfg: ControlConfig) -> None:
         self._suppress = True
         try:
-            idx = self.pump_mode_combo.findData(cfg.pump_mode)
-            self.pump_mode_combo.setCurrentIndex(max(0, idx))
+            self._set_pump_mode(cfg.pump_mode)
             self.pump_slider.setValue(cfg.pump_fixed_duty)
             self.pump_spin.setValue(cfg.pump_fixed_duty)
-            self._on_pump_mode_changed()
 
             self.per_channel_cb.setChecked(cfg.smart_device_per_channel)
-            self._on_per_channel_toggled(cfg.smart_device_per_channel)
-
             for ch in SMART_FAN_CHANNELS:
                 self._cards[ch].load_config(cfg.fan_channels[ch])
+            self._on_per_channel_toggled(cfg.smart_device_per_channel)
         finally:
             self._suppress = False
 
     def write_to_config(self, cfg: ControlConfig) -> None:
-        cfg.pump_mode = str(self.pump_mode_combo.currentData())
+        cfg.pump_mode = self._pump_mode
         cfg.pump_fixed_duty = self.pump_spin.value()
         cfg.smart_device_per_channel = self.per_channel_cb.isChecked()
         for ch in SMART_FAN_CHANNELS:

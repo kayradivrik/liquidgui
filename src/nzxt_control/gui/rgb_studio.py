@@ -329,16 +329,28 @@ class RgbStudioWidget(QWidget):
         self.preview = RgbPreviewWidget()
         layout.addWidget(self.preview)
 
-        # Quick theme presets (2x3 grid)
-        preset_lbl = QLabel("Hazır RGB Temaları (Tek Tık)")
+        # Quick theme presets (2x3 grid with subtle color-strip preview accents)
+        preset_lbl = QLabel("Hazır RGB Temaları")
         preset_lbl.setObjectName("subSectionTitle")
         layout.addWidget(preset_lbl)
 
+        preset_accents = {
+            "thermal": "#34c77b",
+            "cyberpunk": "#ec4899",
+            "arctic": "#38bdf8",
+            "rainbow": "#a855f7",
+            "crimson": "#e05252",
+            "stealth": "#4b5563",
+        }
         preset_grid = QGridLayout()
         preset_grid.setSpacing(6)
         for idx, (pkey, (plabel, _pcfg)) in enumerate(RGB_PRESETS.items()):
             btn = QPushButton(plabel)
             btn.setObjectName("presetButton")
+            accent = preset_accents.get(pkey, "#4f8cff")
+            btn.setStyleSheet(
+                f"QPushButton {{ border-left: 3px solid {accent}; text-align: left; padding-left: 10px; }}"
+            )
             btn.clicked.connect(lambda _c, k=pkey: self._apply_preset(k))
             preset_grid.addWidget(btn, idx // 3, idx % 3)
         layout.addLayout(preset_grid)
@@ -503,17 +515,18 @@ class RgbStudioWidget(QWidget):
         e_layout.addWidget(self.per_led_panel)
         self._update_brush_button()
 
-        # Quick accent swatches
+        # Quick circular accent swatches
         quick_row = QHBoxLayout()
-        quick_row.setSpacing(5)
-        q_lbl = QLabel("Hızlı Renk:")
+        quick_row.setSpacing(7)
+        q_lbl = QLabel("Hızlı Renk")
+        q_lbl.setFixedWidth(68)
         q_lbl.setObjectName("mutedLabel")
         quick_row.addWidget(q_lbl)
         for hex_c in QUICK_SWATCHES:
             sw = QPushButton("")
-            sw.setFixedSize(22, 22)
+            sw.setFixedSize(20, 20)
             sw.setStyleSheet(
-                f"background-color: #{hex_c}; border: 1px solid #475569; border-radius: 4px;"
+                f"background-color: #{hex_c}; border: 1px solid #3a4252; border-radius: 10px; padding: 0;"
             )
             sw.setToolTip(f"#{hex_c.upper()}")
             sw.clicked.connect(lambda _c, hx=hex_c: self._apply_quick_swatch(hx))
@@ -527,19 +540,21 @@ class RgbStudioWidget(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, stretch=1)
 
-        # Bottom action buttons
+        # Bottom action buttons (right-aligned CTA hierarchy matching Curve tab)
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
-        self.off_btn = QPushButton("Tüm Işıkları Kapat")
-        self.off_btn.setObjectName("secondaryButton")
-        self.off_btn.clicked.connect(self._turn_all_off)
+        act_row.addStretch()
 
         self.apply_btn = QPushButton("RGB Aydınlatmayı Uygula ve Kaydet")
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self.apply_requested.emit)
 
+        self.off_btn = QPushButton("Tüm Işıkları Kapat")
+        self.off_btn.setObjectName("secondaryButton")
+        self.off_btn.clicked.connect(self._turn_all_off)
+
+        act_row.addWidget(self.apply_btn)
         act_row.addWidget(self.off_btn)
-        act_row.addWidget(self.apply_btn, stretch=1)
         outer.addLayout(act_row)
 
         self._select_channel("kraken_ring")

@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QSystemTrayIcon,
@@ -432,22 +433,42 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
-    def _make_kpi_tile(self, caption: str, primary: bool = False) -> Tuple[QFrame, QLabel, QLabel]:
+    def _make_kpi_tile(
+        self, caption: str, primary: bool = False
+    ) -> Tuple[QFrame, QLabel, QLabel, QProgressBar]:
         tile = QFrame()
         tile.setObjectName("kpiCardPrimary" if primary else "kpiCard")
         v = QVBoxLayout(tile)
-        v.setContentsMargins(12, 10, 12, 10)
-        v.setSpacing(3)
+        v.setContentsMargins(12, 10, 12, 9)
+        v.setSpacing(4)
         cap = QLabel(caption)
         cap.setObjectName("kpiCaption")
         val = QLabel("--")
         val.setObjectName("kpiValue")
         sub = QLabel("—")
         sub.setObjectName("kpiSub")
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(3)
+        bar.setStyleSheet(
+            "QProgressBar { background-color: #1d222b; border: none; border-radius: 1px; }"
+            "QProgressBar::chunk { background-color: #4f8cff; border-radius: 1px; }"
+        )
         v.addWidget(cap)
         v.addWidget(val)
         v.addWidget(sub)
-        return tile, val, sub
+        v.addWidget(bar)
+        return tile, val, sub, bar
+
+    @staticmethod
+    def _set_kpi_bar(bar: QProgressBar, pct: float, color_hex: str) -> None:
+        bar.setValue(max(0, min(100, int(round(pct)))))
+        bar.setStyleSheet(
+            "QProgressBar { background-color: #1d222b; border: none; border-radius: 1px; }"
+            f"QProgressBar::chunk {{ background-color: {color_hex}; border-radius: 1px; }}"
+        )
 
     def _build_left_panel(self) -> QFrame:
         panel = QFrame()
@@ -460,13 +481,15 @@ class MainWindow(QMainWindow):
         sec_title.setObjectName("sectionTitle")
         layout.addWidget(sec_title)
 
-        # Compact 2x2 KPI strip: Sıvı (highlighted), Pompa, CPU, GPU
+        # Compact 2x2 KPI strip: Sıvı (highlighted), Pompa, CPU, GPU with live thermal bars
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(9)
-        t_liq, self.liquid_temp_big, self.liquid_state_lbl = self._make_kpi_tile("Sıvı Sıcaklığı", primary=True)
-        t_pump, self.pump_kpi_val, self.pump_kpi_sub = self._make_kpi_tile("Pompa")
-        t_cpu, self.cpu_kpi_val, self.cpu_kpi_sub = self._make_kpi_tile("CPU")
-        t_gpu, self.gpu_kpi_val, self.gpu_kpi_sub = self._make_kpi_tile("GPU")
+        t_liq, self.liquid_temp_big, self.liquid_state_lbl, self.liquid_kpi_bar = self._make_kpi_tile(
+            "Sıvı Sıcaklığı", primary=True
+        )
+        t_pump, self.pump_kpi_val, self.pump_kpi_sub, self.pump_kpi_bar = self._make_kpi_tile("Pompa")
+        t_cpu, self.cpu_kpi_val, self.cpu_kpi_sub, self.cpu_kpi_bar = self._make_kpi_tile("CPU")
+        t_gpu, self.gpu_kpi_val, self.gpu_kpi_sub, self.gpu_kpi_bar = self._make_kpi_tile("GPU")
         kpi_grid.addWidget(t_liq, 0, 0)
         kpi_grid.addWidget(t_pump, 0, 1)
         kpi_grid.addWidget(t_cpu, 1, 0)
@@ -1167,47 +1190,78 @@ class MainWindow(QMainWindow):
                 f"NZXT Control | Sıvı: {liq_txt} | Pompa: {rpm_txt} | CPU: {cpu_txt} | GPU: {gpu_txt} | Profil: {prof_txt}"
             )
 
-        # Update 2x2 KPI tiles
+        # Update 2x2 live KPI tiles with dynamic thermal color & micro progress bars
         if liquid_temp is not None:
             self.liquid_temp_big.setText(f"{liquid_temp:.1f} °C")
+            liq_pct = ((liquid_temp - 20.0) / 25.0) * 100.0
             if emergency:
+                liq_col = "#e05252"
                 self.liquid_state_lbl.setText("Acil %100 aktif")
-                self.liquid_temp_big.setStyleSheet("color: #e05252;")
             elif liquid_temp >= 36.0:
+                liq_col = "#e5a039"
                 self.liquid_state_lbl.setText("Yük altında")
-                self.liquid_temp_big.setStyleSheet("color: #e5a039;")
             else:
+                liq_col = "#4f8cff"
                 self.liquid_state_lbl.setText("Normal")
-                self.liquid_temp_big.setStyleSheet("color: #4f8cff;")
+            self.liquid_temp_big.setStyleSheet(f"color: {liq_col};")
+            self._set_kpi_bar(self.liquid_kpi_bar, liq_pct, liq_col)
         else:
             self.liquid_temp_big.setText("-- °C")
             self.liquid_state_lbl.setText("Bağlı değil")
             self.liquid_temp_big.setStyleSheet("color: #7c8594;")
+            self._set_kpi_bar(self.liquid_kpi_bar, 0, "#4f8cff")
 
         if snapshot.kraken is not None and snapshot.kraken.pump_rpm is not None:
             rpm = snapshot.kraken.pump_rpm
             self.pump_kpi_val.setText(f"{rpm} RPM")
-            self.pump_kpi_val.setStyleSheet("color: #e05252;" if rpm <= 0 else "color: #f1f4f8;")
+            p_col = "#e05252" if rpm <= 0 else "#4f8cff"
+            self.pump_kpi_val.setStyleSheet("color: #e05252;" if rpm <= 0 else "color: #f3f5f9;")
             duty_p = snapshot.kraken.pump_duty_pct
             self.pump_kpi_sub.setText(f"Görev %{duty_p}" if duty_p is not None else "Kraken")
+            self._set_kpi_bar(self.pump_kpi_bar, float(duty_p or 0), p_col)
         else:
             self.pump_kpi_val.setText("-- RPM")
             self.pump_kpi_val.setStyleSheet("color: #7c8594;")
             self.pump_kpi_sub.setText("Bağlı değil")
+            self._set_kpi_bar(self.pump_kpi_bar, 0, "#4f8cff")
 
         if sys_temps.cpu_temp_c is not None:
-            self.cpu_kpi_val.setText(f"{sys_temps.cpu_temp_c:.1f} °C")
-            self.cpu_kpi_sub.setText(sys_temps.cpu_source or "hwmon")
+            ct = sys_temps.cpu_temp_c
+            c_col = "#e05252" if ct >= 82.0 else ("#e5a039" if ct >= 68.0 else "#34c77b")
+            self.cpu_kpi_val.setText(f"{ct:.1f} °C")
+            self.cpu_kpi_val.setStyleSheet(f"color: {'#f3f5f9' if ct < 68.0 else c_col};")
+            sub_parts = []
+            if sys_temps.cpu_usage_pct is not None:
+                sub_parts.append(f"%{sys_temps.cpu_usage_pct:.0f}")
+            if sys_temps.cpu_freq_mhz is not None:
+                sub_parts.append(f"{sys_temps.cpu_freq_mhz / 1000.0:.2f} GHz")
+            self.cpu_kpi_sub.setText(" • ".join(sub_parts) if sub_parts else (sys_temps.cpu_source or "hwmon"))
+            self._set_kpi_bar(self.cpu_kpi_bar, ((ct - 25.0) / 70.0) * 100.0, c_col)
         else:
             self.cpu_kpi_val.setText("-- °C")
+            self.cpu_kpi_val.setStyleSheet("color: #7c8594;")
             self.cpu_kpi_sub.setText("Okunamadı")
+            self._set_kpi_bar(self.cpu_kpi_bar, 0, "#34c77b")
 
         if sys_temps.gpu_temp_c is not None:
-            self.gpu_kpi_val.setText(f"{sys_temps.gpu_temp_c:.1f} °C")
-            self.gpu_kpi_sub.setText(sys_temps.gpu_name[:22] if sys_temps.gpu_name else "nvidia-smi")
+            gt = sys_temps.gpu_temp_c
+            g_col = "#e05252" if gt >= 82.0 else ("#e5a039" if gt >= 68.0 else "#34c77b")
+            self.gpu_kpi_val.setText(f"{gt:.1f} °C")
+            self.gpu_kpi_val.setStyleSheet(f"color: {'#f3f5f9' if gt < 68.0 else g_col};")
+            g_parts = []
+            if sys_temps.gpu_usage_pct is not None:
+                g_parts.append(f"%{sys_temps.gpu_usage_pct:.0f}")
+            if sys_temps.gpu_power_w is not None:
+                g_parts.append(f"{sys_temps.gpu_power_w:.0f} W")
+            if not g_parts and sys_temps.gpu_name:
+                g_parts.append(sys_temps.gpu_name[:22])
+            self.gpu_kpi_sub.setText(" • ".join(g_parts) if g_parts else "GPU")
+            self._set_kpi_bar(self.gpu_kpi_bar, ((gt - 25.0) / 65.0) * 100.0, g_col)
         else:
             self.gpu_kpi_val.setText("-- °C")
+            self.gpu_kpi_val.setStyleSheet("color: #7c8594;")
             self.gpu_kpi_sub.setText("Algılanmadı")
+            self._set_kpi_bar(self.gpu_kpi_bar, 0, "#34c77b")
 
         # Populate live telemetry table
         rows: List[Tuple[str, str, str]] = []
