@@ -432,12 +432,12 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
-    def _make_kpi_tile(self, caption: str) -> Tuple[QFrame, QLabel, QLabel]:
+    def _make_kpi_tile(self, caption: str, primary: bool = False) -> Tuple[QFrame, QLabel, QLabel]:
         tile = QFrame()
-        tile.setObjectName("kpiCard")
+        tile.setObjectName("kpiCardPrimary" if primary else "kpiCard")
         v = QVBoxLayout(tile)
-        v.setContentsMargins(11, 9, 11, 9)
-        v.setSpacing(2)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(3)
         cap = QLabel(caption)
         cap.setObjectName("kpiCaption")
         val = QLabel("--")
@@ -453,17 +453,17 @@ class MainWindow(QMainWindow):
         panel = QFrame()
         panel.setObjectName("panelCard")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 15, 16, 15)
         layout.setSpacing(12)
 
         sec_title = QLabel("Canlı İzleme")
         sec_title.setObjectName("sectionTitle")
         layout.addWidget(sec_title)
 
-        # Compact 2x2 KPI strip: Sıvı, Pompa, CPU, GPU
+        # Compact 2x2 KPI strip: Sıvı (highlighted), Pompa, CPU, GPU
         kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(8)
-        t_liq, self.liquid_temp_big, self.liquid_state_lbl = self._make_kpi_tile("Sıvı Sıcaklığı")
+        kpi_grid.setSpacing(9)
+        t_liq, self.liquid_temp_big, self.liquid_state_lbl = self._make_kpi_tile("Sıvı Sıcaklığı", primary=True)
         t_pump, self.pump_kpi_val, self.pump_kpi_sub = self._make_kpi_tile("Pompa")
         t_cpu, self.cpu_kpi_val, self.cpu_kpi_sub = self._make_kpi_tile("CPU")
         t_gpu, self.gpu_kpi_val, self.gpu_kpi_sub = self._make_kpi_tile("GPU")
@@ -527,18 +527,20 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         profile_row = QHBoxLayout()
-        profile_row.setSpacing(8)
-        for key in ("silent", "balanced", "performance"):
+        profile_row.setSpacing(0)
+        profile_keys = ("silent", "balanced", "performance")
+        for idx, key in enumerate(profile_keys):
             btn = QPushButton(PROFILE_LABELS[key])
             btn.setCheckable(True)
-            btn.setObjectName("profileButton")
+            btn.setObjectName("segLeft" if idx == 0 else ("segRight" if idx == len(profile_keys) - 1 else "segMid"))
             btn.clicked.connect(lambda _checked, k=key: self._on_profile_selected(k))
             self._profile_buttons[key] = btn
             profile_row.addWidget(btn)
         layout.addLayout(profile_row)
 
-        # Interactive curve preview chart
+        # Interactive Bezier drag-and-drop curve editor chart
         self.curve_widget = CurvePreviewWidget()
+        self.curve_widget.point_dragged.connect(self._on_curve_point_dragged)
         layout.addWidget(self.curve_widget)
 
         # Curve table editor (Temperature -> Pump % & Fan %)
@@ -590,9 +592,10 @@ class MainWindow(QMainWindow):
         self.curve_table.setFixedHeight(32 * len(CURVE_TEMPS) + 30)
         layout.addWidget(self.curve_table)
 
-        # Action buttons
+        # Action buttons (clean right-aligned CTA hierarchy)
         actions = QHBoxLayout()
-        actions.setSpacing(10)
+        actions.setSpacing(8)
+        actions.addStretch()
 
         self.reset_btn = QPushButton("Varsayılana Sıfırla")
         self.reset_btn.setObjectName("secondaryButton")
@@ -602,8 +605,8 @@ class MainWindow(QMainWindow):
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self._on_apply_clicked)
 
+        actions.addWidget(self.apply_btn)
         actions.addWidget(self.reset_btn)
-        actions.addWidget(self.apply_btn, stretch=1)
         layout.addLayout(actions)
 
         # --- Tab 2: Detailed Fan & Pump Studio ---
@@ -701,6 +704,12 @@ class MainWindow(QMainWindow):
         self.config.active_profile = "custom"
         self._update_profile_buttons("custom")
         self._refresh_curve_preview()
+
+    def _on_curve_point_dragged(self, kind: str, temp_c: int, duty_pct: int) -> None:
+        """Sync direct mouse drag on the curve chart back to the corresponding spinbox."""
+        spin = self._pump_spins.get(temp_c) if kind == "pump" else self._fan_spins.get(temp_c)
+        if spin is not None and spin.isEnabled():
+            spin.setValue(int(duty_pct))
 
     def _on_profile_selected(self, profile_key: str) -> None:
         if profile_key not in BUILTIN_PROFILES:

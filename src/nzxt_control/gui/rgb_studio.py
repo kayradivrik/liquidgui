@@ -7,7 +7,16 @@ import math
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QConicalGradient, QFont, QLinearGradient, QPainter, QPen
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QConicalGradient,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QRadialGradient,
+)
 from PyQt6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -137,14 +146,26 @@ class RgbPreviewWidget(QWidget):
         cy = rect.height() / 2.0 + 4.0
         radius = 42.0
 
-        # Outer dark pump cap
-        painter.setBrush(QBrush(QColor("#0d0f13")))
-        painter.setPen(QPen(QColor("#262b35"), 1.5))
-        painter.drawEllipse(QPointF(cx, cy), radius + 7, radius + 7)
-
         ring_colors = _preview_colors_for_channel(
             ring_cfg, self._liquid_temp, self._cpu_temp, self._gpu_temp, enabled
         )
+
+        # Subtle ambient radial glow behind Kraken pump ring
+        if enabled and ring_cfg.mode != "off":
+            bloom = QRadialGradient(QPointF(cx, cy), radius + 16)
+            glow_c = QColor(ring_colors[0])
+            glow_c.setAlpha(45)
+            bloom.setColorAt(0.45, glow_c)
+            bloom.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.setBrush(QBrush(bloom))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(cx, cy), radius + 16, radius + 16)
+
+        # Outer matte metallic pump cap
+        painter.setBrush(QBrush(QColor("#0c0e13")))
+        painter.setPen(QPen(QColor("#2c3240"), 1.6))
+        painter.drawEllipse(QPointF(cx, cy), radius + 7, radius + 7)
+
         pulse_alpha = 1.0
         if enabled and ring_cfg.mode in ("breathing", "super-breathing", "pulse", "rainbow-pulse"):
             pulse_alpha = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(self._phase * 1.4))
@@ -161,13 +182,14 @@ class RgbPreviewWidget(QWidget):
         grad.setColorAt(1.0, last_c)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QBrush(grad), 7.5))
+        painter.setPen(QPen(QBrush(grad), 6.5))
         painter.drawEllipse(QPointF(cx, cy), radius, radius)
 
-        # Inner infinity ring reflection
-        inner_pen = QPen(QBrush(grad), 2.5)
-        painter.setPen(inner_pen)
-        painter.drawEllipse(QPointF(cx, cy), radius - 9, radius - 9)
+        # Dual inner infinity-mirror depth reflections
+        painter.setPen(QPen(QBrush(grad), 2.2))
+        painter.drawEllipse(QPointF(cx, cy), radius - 8, radius - 8)
+        painter.setPen(QPen(QBrush(grad), 1.0))
+        painter.drawEllipse(QPointF(cx, cy), radius - 14, radius - 14)
 
         # Logo text in center
         logo_colors = _preview_colors_for_channel(
@@ -350,13 +372,14 @@ class RgbStudioWidget(QWidget):
         t_grid.addWidget(self.smart_sync_cb, 1, 1)
         layout.addWidget(toggles_card)
 
-        # Target channel selector
+        # Target channel connected segmented bar
         chan_row = QHBoxLayout()
-        chan_row.setSpacing(6)
-        for key, label in self.CHANNEL_KEYS:
+        chan_row.setSpacing(0)
+        total_ch = len(self.CHANNEL_KEYS)
+        for idx, (key, label) in enumerate(self.CHANNEL_KEYS):
             btn = QPushButton(label)
             btn.setCheckable(True)
-            btn.setObjectName("channelTabButton")
+            btn.setObjectName("segLeft" if idx == 0 else ("segRight" if idx == total_ch - 1 else "segMid"))
             btn.clicked.connect(lambda _c, k=key: self._select_channel(k))
             self._channel_buttons[key] = btn
             chan_row.addWidget(btn)
