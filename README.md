@@ -1,77 +1,63 @@
-# NZXT Kraken X & Smart Device V2 Kontrol Arayüzü (Arch Linux)
+<div align="center">
 
-Arch Linux üzerinde **NZXT Kraken X** (X42/X52/X62/X72 ve X53/X63/X73) sıvı soğutucu ile **NZXT Smart Device V2** fan kontrolcüsü için `liquidctl` tabanlı, sade, hafif ve çok katmanlı failsafe korumalı izleme/kontrol uygulaması.
+# liquidgui — NZXT Control for Arch Linux
 
-## Özellikler ve Güvenlik Mimarisi
+**NZXT Kraken X** sıvı soğutucular ve **NZXT Smart Device V2** için `liquidctl` tabanlı, **PyQt6** arayüzlü, çok katmanlı **failsafe** korumalı izleme, fan/pompa ve RGB kontrol uygulaması.
 
-- **Canlı Donanım İzleme (Sol Panel):**
-  - **Sıvı sıcaklığı (°C)**, **pompa RPM / görev %**, **Smart Device V2 fan hızları** ve **dahili kasa ses sensörü (dB)** (`liquidctl --json status`).
-  - **CPU sıcaklığı** (`psutil` + `/sys/class/hwmon` yedeği) ve **GPU sıcaklığı** (NVIDIA `nvidia-smi` + AMD `amdgpu` / `hwmon` otomatik desteği).
-  - Cihaz bulunamaması, izin hatası veya sürücü çakışması durumunda uygulama çökmez; net bir uyarı bandı gösterir.
-- **5 Sekmeli Kontrol Merkezi (Sağ Panel + Zengin Sistem Tepsisi):**
-  - **Eğri & Profil:** Tek tıkla **Sessiz / Dengeli / Performans** seçimi (`Ctrl+1/2/3`), canlı sıvı sıcaklığı işaretçili eğri grafiği ve üst barda **Turbo %100 (5 dk)** (`Ctrl+T`).
-  - **Fan & Pompa:** Kraken pompa için korumalı donanım eğrisi veya sabit hız (`%40–%100`, `40°C`'de daima `%100`); Smart Device V2 için senkronize veya bağımsız **`Fan 1 / Fan 2 / Fan 3`** (özel isim, **Sıvı / GPU / CPU** sensör kaynağı seçimi, sabit hız veya eğri + ofset ve fiziksel fan bulmak için **Tanı 5sn** butonu).
-  - **RGB & Işıklar:** Kraken X (`Halka`, `Logo`, `Senkronize`) ve Smart Device V2 (`LED 1`, `LED 2`, `Senkronize`) için 29 `liquidctl` efekti, **Tekil LED Boyama Editörü (Kraken 8 LED / Smart Device V2 40 LED'e kadar)**, hız/yön/parlaklık, 6 hazır tema, **canlı Sıvı / CPU / GPU sıcaklığına duyarlı RGB** ve acil durumda (`>40°C` / `0 RPM`) kasayı kırmızı yakma!
-  - **Grafik & Sağlık:** Canlı çoklu zaman serisi grafiği (Sıvı/CPU/GPU/Fan), **Genişletilmiş PC İzleme** (CPU %/MHz, GPU %/MHz/W/VRAM, RAM, Disk, Ağ) + **Sistem Özellikleri (Specs)**, `%0–%100` Sağlık Skoru, `dT/dt` ısınma hızı, fan durma & pompa aşınma tespiti, CPU–Sıvı ΔT macun/montaj analizi, donmuş sensör kurtarma, Min/Ort/Maks oturum istatistikleri, CSV kayıt, Olay Günlüğü, tek-tık `USB Yeniden Başlat` ve Markdown Tanılama Raporu.
-  - **Otomasyon:** **Uygulama Bazlı Çoklu Profil (App Sync)** (her uygulama/oyun için ayrı soğutma + RGB teması), **Otomatik Oyun Modu**, **Gece Modu** zamanlayıcısı, **Akıllı Oyun DND + Sesli Acil Alarm**, test bildirimi, XDG Autostart, özel isimlendirilebilir profiller ve JSON dışa/içe aktarma + `.bak` otomatik kurtarma.
-  - **Mini Mod (`Ctrl+M`), Canlı Tepsi Simgesi & Waybar:** Sürüklenebilir, her zaman üstte kompakt **Mini Mod** penceresi, tepside canlı sıvı sıcaklığı/profil/RGB/Turbo menüsü ve `extras/waybar-module.jsonc` ile sıfır USB yüküyle Waybar entegrasyonu.
-- **6 Katmanlı Stabilite, Donanım Sağlığı ve Failsafe:**
-  1. **Asla %0'a inmez:** Pompa alt sınırı `%40`, fan alt sınırı `%30` donanım ve yazılım seviyesinde kilitlidir.
-  2. **Çoklu Acil Durum Koruması + Oyun İçi Bildirim:**
-     - Sıvı sıcaklığı `>40°C` olursa tüm fan ve pompa gecikmesiz anlık okumayla `%100`'e çekilir (`38°C` histerezis) + `notify-send` kritik bildirimi gönderilir.
-     - **Pompa `0 RPM` (durma/arıza)** algılanırsa anında `%100` acil durum + kritik masaüstü bildirimi.
-     - **Kör Uçuş Koruması:** Üst üste `3` okuma hatasında otomatik `liquidctl initialize all` denenir ve fanlar güvenli `%90–%100` hızına çekilir.
-     - **İkincil CPU Yedeği:** Kraken sensörü okunamıyorsa CPU `>= 85°C` olduğunda fanlar `%100` yapılır.
-  3. **Fan Hunting Önleyici Asimetrik Sönümleme:** `31.9°C ↔ 32.0°C` gibi küçük dalgalanmalarda hareketli ortalama + `>=%2` ölü bant (deadband) ile USB yazma trafiği ~%95 azaltılır; gerçek ısınma sıçramalarında (`>+0.6°C`) ve `>40°C` acil durumda gecikmesiz tepki verir.
-  4. **Tek-Yazıcı Mimari (`/run/nzxt-control/state.json`):** `systemd` servisi aktifken USB HID ile **yalnızca servis** konuşur; GUI veriyi `state.json` üzerinden sıfır USB yüküyle okur, ayar değişikliklerini config + `SIGHUP` ile iletir. Kilit dosyası `/run/nzxt-control/liquidctl.lock` üzerinde tutulur.
-  5. **Uyku / Uyanma (`Suspend / Resume`) Koruması:** `/usr/lib/systemd/system-sleep/nzxt-control-resume` kancası ve daemon içi saat sıçraması tespiti ile uyanma sonrası `liquidctl initialize all` ve eğriler otomatik geri yüklenir.
-  6. **`systemd` Watchdog (`Type=notify`, `WatchdogSec=30`) & Çekirdek Sürücü Tanılama:** Servis kilitlenirse 30 saniyede otomatik yeniden başlatılır; `nzxt_smart2` / `nzxt_kraken2` çekirdek sürücüsü çakışmaları `--check` ve GUI üzerinden bildirilir.
+[![CI](https://github.com/kayradivrik/liquidgui/actions/workflows/ci.yml/badge.svg)](https://github.com/kayradivrik/liquidgui/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/Arch%20Linux-1793D1?logo=archlinux&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![UI](https://img.shields.io/badge/GUI-PyQt6-41CD52?logo=qt&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-64748b)
 
-## Klasör Yapısı
+<br/>
 
-```text
-.
-├── config/
-│   └── default-config.json              # Varsayılan güvenli profil ve eğri yapılandırması
-├── modprobe/
-│   └── nzxt-liquidctl-blacklist.conf    # İsteğe bağlı nzxt_smart2 / nzxt_kraken2 kara liste dosyası
-├── scripts/
-│   ├── apply-safe-defaults.sh           # Açılış ve uyanmada güvenli eğri uygulayan failsafe betiği
-│   ├── nzxt-control-sleep.sh            # systemd-sleep uyku/uyanma kurtarma kancası
-│   └── install-arch.sh                  # Arch Linux tek adım kurulum betiği
-├── src/nzxt_control/
-│   ├── config.py                        # Profil ve JSON yapılandırma yönetimi
-│   ├── safety.py                        # Alt sınır (%40/%30), >40°C, 0 RPM, kör uçuş ve CPU yedeği
-│   ├── sensors.py                       # CPU (psutil/hwmon) ve GPU (nvidia-smi) sensör okuyucu
-│   ├── liquidctl_client.py              # liquidctl --json status ayrıştırıcı ve HID kilitli istemci
-│   ├── state.py                         # Tek-yazıcı /run/nzxt-control/state.json IPC modülü
-│   ├── sdnotify.py                      # Bağımlılıksız systemd sd_notify & Watchdog istemcisi
-│   ├── diagnostics.py                   # nzxt_smart2 / nzxt_kraken2 çekirdek sürücü kontrolü
-│   ├── notifications.py                 # Kritik masaüstü bildirimi (notify-send)
-│   ├── daemon.py                        # systemd arka plan kontrol ve failsafe servisi
-│   └── gui/                             # PyQt6 tek ekranlı arayüz ve eğri grafiği
-├── systemd/
-│   └── nzxt-control.service             # Type=notify + WatchdogSec=30 arka plan servisi
-├── udev/
-│   └── 71-nzxt-liquidctl.rules          # Root olmadan USB HID erişim kuralları
-├── tests/                               # Birim testleri
-├── requirements.txt
-└── pyproject.toml
-```
+<img src="docs/preview.jpg" alt="NZXT Control Arch Linux Arayüz Önizlemesi" width="940" />
+
+</div>
+
+---
+
+## Neden liquidgui?
+
+NZXT'nin resmi CAM yazılımı Linux'ta çalışmaz ve arka planda yüksek bellek ile bulut telemetrisi kullanır. **liquidgui**, Arch Linux üzerinde sıfır telemetri, yerel `systemd` Watchdog koruması ve donanım seviyesinde güvenli pompa eğrileriyle **%100 yerli ve kararlı** bir çözüm sunar.
+
+### Öne Çıkan Özellikler
+
+| Alan | Özellikler |
+| :--- | :--- |
+| **Canlı İzleme** | `liquidctl --json status` ile **sıvı sıcaklığı (°C)**, **pompa RPM/%**, **Smart Device V2 fan kanalları** ve **dahili kasa sesi (dB)**; ayrıca **CPU** (`psutil`/`hwmon`), **GPU** (NVIDIA `nvidia-smi` + AMD `amdgpu` hwmon), **RAM**, **Disk**, **Ağ** ve **Sistem Özellikleri**. |
+| **Fan & Pompa Kontrolü** | Tek tık **Sessiz / Dengeli / Performans** profilleri (`Ctrl+1/2/3`), canlı sıvı sıcaklığı işaretçili eğri grafiği, **Turbo %100 (5 dk)** (`Ctrl+T`), bağımsız **`Fan 1/2/3`** kontrolü (özel isim, **Sıvı/GPU/CPU** sensör kaynağı, ofset/sabit hız) ve fiziksel fan bulmak için **Tanı (5sn)** testi. |
+| **RGB & Işık Stüdyosu** | Kraken X (`Halka`, `Logo`, `Senkronize`) ve Smart Device V2 (`LED 1`, `LED 2`, `Senkronize`) için **29 efekt**, **Tekil LED Boyama Editörü** (Kraken 8 LED / Smart Device V2 **40 LED'e kadar** + Gradyan & Gökkuşağı), 6 hazır tema, **canlı Sıvı/CPU/GPU sıcaklığına duyarlı RGB** ve acil durumda tüm kasayı kırmızı yakma. |
+| **Otomasyon & Oyun** | **App Sync** (uygulama/oyun bazlı ayrı soğutma + RGB profili), **Otomatik Oyun Modu** (Steam/Proton/Lutris/`gamescope`), **Gece Modu** zamanlayıcısı, **Akıllı Oyun DND + Sesli Acil Alarm**, **Mini Mod** (`Ctrl+M`) yüzen pencere, canlı **Sistem Tepsisi** simgesi ve sıfır USB yüküyle **Waybar** entegrasyonu. |
+| **Tanılama & Kayıt** | Canlı çoklu zaman serisi grafiği, `%0–%100` **Sağlık Skoru**, `dT/dt` ısınma hızı, CPU–Sıvı `ΔT` macun/montaj analizi, oturum Min/Ort/Maks istatistikleri, CSV kayıt, Olay Günlüğü, `.bak` otomatik kurtarma ve JSON dışa/içe aktarma. |
+
+---
+
+## Çok Katmanlı Güvenlik (Failsafe) Mimarisi
+
+> [!IMPORTANT]
+> Uygulama kapansa, GUI çökse veya işletim sistemi donma yaşasa bile pompa ve fanlar **asla `%0`'a inmez**.
+
+1. **Sert Donanım & Yazılım Alt Sınırları:** Pompa daima `>= %40`, fanlar daima `>= %30` aralığında kilitlidir. Sabit pompa modunda bile Kraken belleğine korumalı hibrit donanım eğrisi (`20°C–38°C sabit, 40°C → %100`) yazılır.
+2. **Gecikmesiz Acil Durum (`>40°C` & `0 RPM`):** Sıvı sıcaklığı `40°C` üstüne çıktığında veya pompa `0 RPM` raporladığında (yumuşatma filtresi beklemeden) tüm fanlar ve pompa anında `%100` hızına çekilir, masaüstü kritik uyarısı + sesli alarm + kırmızı RGB tetiklenir (`38°C` histerezis).
+3. **Kör Uçuş & İkincil Korumalar:** Üst üste 3 sensör hatasında otomatik `liquidctl initialize all` denenir ve fanlar `%90–%100` güvenli hıza alınır; Kraken sensörü yoksa CPU `>= 85°C` yedeği, yüksek GPU ısısında (`>= 83°C`) kasa fan tabanı, fan durmasında (`0 RPM`) diğer fanlara `+%25` telafi ve donmuş sensörde otomatik USB kurtarma devreye girer.
+4. **Tek-Yazıcı Mimari & `systemd` Watchdog:** USB HID ile yalnızca arka plan servisi konuşur (`Type=notify`, `WatchdogSec=30`). GUI canlı veriyi `/run/nzxt-control/state.json` üzerinden sıfır USB çakışmasıyla okur.
+5. **Uyku / Uyanma (`Suspend / Resume`) Koruması:** `/usr/lib/systemd/system-sleep/nzxt-control-resume` kancası ve daemon içi saat sıçraması tespiti ile uyanma sonrası cihazlar, eğriler ve RGB otomatik geri yüklenir.
+
+---
 
 ## Arch Linux Kurulumu
 
-### 1. Sistem Bağımlılıklarını Kurun
+### 1. Sistem Paketlerini Kurun
 
 ```bash
 sudo pacman -S liquidctl python-pyqt6 python-psutil libnotify
 ```
 
-*(İsteğe bağlı olarak Python sanal ortamı için: `pip install -r requirements.txt`)*
-
 ### 2. Temiz Kurulum (`/opt/nzxt-control` — Sistem Python'unu Kirletmez)
 
-`install-arch.sh` betiği `pip --break-system-packages` kullanmaz; uygulamayı `/opt/nzxt-control` altına kurarak doğrudan `pacman`'in yönettiği `python-pyqt6` ve `python-psutil` paketlerini kullanır (`pacman -Syu` güncellemelerinde bozulmaz):
+`install-arch.sh` betiği `pip --break-system-packages` kullanmaz; uygulamayı `/opt/nzxt-control` altına kurarak doğrudan `pacman` paketlerini kullanır ve `pacman -Syu` güncellemelerinde bozulmaz:
 
 ```bash
 git clone https://github.com/kayradivrik/liquidgui.git
@@ -79,46 +65,118 @@ cd liquidgui
 sudo bash scripts/install-arch.sh
 ```
 
-`nzxt_smart2` / `nzxt_kraken2` çekirdek modülleri ile HID çakışması yaşıyorsanız kara listeyi de otomatik eklemek için:
+> [!TIP]
+> Güncel Arch çekirdeklerinde dahili `nzxt_smart2` / `nzxt_kraken2` modülleri Smart Device V2 üzerinde `liquidctl` ile HID çakışması oluşturabilir. Kurulumu şu bayrakla yapıp yeniden başlatmanız önerilir:
+> ```bash
+> sudo bash scripts/install-arch.sh --blacklist-kernel-drivers
+> sudo reboot
+> ```
+
+**Alternatif — Yerel Arch Paketi (`PKGBUILD`):**
 
 ```bash
-sudo bash scripts/install-arch.sh --blacklist-kernel-drivers
+cd packaging && makepkg -si
+sudo systemctl enable --now nzxt-control.service
 ```
-
-*(İsteğe bağlı olarak doğrudan Arch paketi oluşturup `pacman` ile yönetmek için: `cd packaging && makepkg -si`)*
 
 *(Kaldırmak için: `sudo bash scripts/uninstall-arch.sh`)*
 
-## Kullanım
+---
+
+## Kullanım & CLI
 
 ```bash
-# Sistem ve çekirdek sürücüsü tanılaması:
+# Sistem, donanım ve çekirdek sürücüsü tanılaması
 nzxt-control --check
 
-# GUI uygulamasını açma:
+# Masaüstü arayüzünü aç
 nzxt-control
 
-# Doğrudan sistem tepsisinde başlatma (otomatik başlangıç için ideal):
+# Doğrudan sistem tepsisinde başlat (XDG Autostart için)
 nzxt-control --minimized
 
-# Waybar / Polybar JSON durumu (sıfır USB yükü — state.json okur):
+# Fiziksel donanım olmadan simülasyon modunda önizle
+PYTHONPATH=src python3 -m nzxt_control --mock
+
+# Waybar / Polybar JSON çıkışı (sıfır USB yükü — state.json okur)
 nzxt-control --status-json
 
-# Terminalden / Hyprland kısayolundan hızlı kontrol:
+# Terminalden / Hyprland kısayolundan anında kontrol
 nzxt-control --set-profile performance
 nzxt-control --set-rgb-preset cyberpunk
 nzxt-control --turbo 300
 nzxt-control --support-bundle
-
-# Fiziksel donanım olmadan simülasyon modunda test etme:
-PYTHONPATH=src python3 -m nzxt_control --mock
-
-# Arka plan servisini ve Watchdog durumunu izleme:
-systemctl status nzxt-control.service
-journalctl -u nzxt-control.service -f
 ```
 
-## Testleri Çalıştırma
+### Waybar Entegrasyonu
+
+Hazır şablon [extras/waybar-module.jsonc](extras/waybar-module.jsonc) dosyasındadır:
+
+```jsonc
+"custom/nzxt": {
+  "exec": "nzxt-control --status-json",
+  "return-type": "json",
+  "interval": 2,
+  "on-click": "nzxt-control",
+  "on-click-right": "nzxt-control --turbo 300",
+  "on-click-middle": "nzxt-control --cancel-turbo"
+}
+```
+
+### Klavye Kısayolları
+
+| Kısayol | İşlev |
+| :--- | :--- |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Sessiz / Dengeli / Performans profili |
+| `Ctrl+T` | Turbo %100 (5 dk) başlat / iptal et |
+| `Ctrl+M` | Mini Mod yüzen pencereyi aç / kapat |
+| `Ctrl+L` | Tüm RGB aydınlatmayı aç / kapat |
+| `Ctrl+S` | Aktif eğriyi uygula ve kaydet |
+
+---
+
+## Klasör Yapısı
+
+```text
+.
+├── .github/workflows/ci.yml             # Otomatik birim test & sözdizimi CI
+├── config/default-config.json           # Varsayılan güvenli profil & RGB ayarları
+├── docs/preview.jpg                     # Arayüz önizleme görseli
+├── extras/waybar-module.jsonc           # Hazır Arch Waybar modülü
+├── modprobe/nzxt-liquidctl-blacklist.conf
+├── packaging/
+│   ├── PKGBUILD                         # Yerel Arch makepkg paketi
+│   ├── nzxt-control.install             # Pacman kurulum/kaldırma kancası
+│   └── nzxt-control.desktop             # Masaüstü uygulama başlatıcısı
+├── scripts/
+│   ├── apply-safe-defaults.sh           # Açılış & uyanma failsafe betiği
+│   ├── nzxt-control-sleep.sh            # systemd-sleep uyanma kancası
+│   ├── install-arch.sh                  # Temiz /opt/nzxt-control kurulumu
+│   └── uninstall-arch.sh                # Temiz kaldırma betiği
+├── src/nzxt_control/
+│   ├── automation.py                    # App Sync, GameMode, Gece Modu, Turbo
+│   ├── autostart.py                     # XDG Autostart yöneticisi
+│   ├── cli.py                           # Waybar JSON & terminal komutları
+│   ├── config.py                        # Profiller, .bak kurtarma, dışa/içe aktar
+│   ├── daemon.py                        # Tek-yazıcı systemd failsafe servisi
+│   ├── diagnostics.py                   # nzxt_smart2 / nzxt_kraken2 kontrolü
+│   ├── health.py                        # Sağlık skoru, dT/dt, fan durma, CSV, log
+│   ├── liquidctl_client.py              # HID kilitli liquidctl & RGB istemcisi
+│   ├── notifications.py                 # Akıllı DND & sesli kritik bildirim
+│   ├── rgb.py                           # 29 efekt, 40 LED & termal renk motoru
+│   ├── safety.py                        # %40/%30 alt sınır, >40°C & asimetrik filtre
+│   ├── sdnotify.py                      # Bağımlılıksız systemd Watchdog istemcisi
+│   ├── sensors.py                       # CPU/GPU (NVIDIA+AMD)/RAM/Disk/Ağ/Specs
+│   ├── state.py                         # /run/nzxt-control/state.json & command.json
+│   └── gui/                             # Sade mat PyQt6 arayüzü & Mini Mod
+├── systemd/nzxt-control.service         # Type=notify + WatchdogSec=30 servisi
+├── udev/71-nzxt-liquidctl.rules         # Root olmadan USB HID erişim kuralları
+└── tests/                               # 46 otomatik birim testi
+```
+
+---
+
+## Testler
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
@@ -126,4 +184,4 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ## Lisans
 
-MIT
+[MIT](LICENSE)
