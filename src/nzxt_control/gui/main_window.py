@@ -174,12 +174,14 @@ class ApplySettingsWorker(QThread):
                     self._fan_duty,
                     gpu_temp_c=self._gpu_temp_c,
                     cpu_temp_c=self._cpu_temp_c,
+                    liquid_temp_c=self._liquid_temp_c,
                 )
                 results.append(self._client.set_smart_device_fan_duty(ch_duty, channel=ch))
         else:
+            safe_sync = max(self._fan_duty, self._config.sync_fan_min_duty())
             results.append(
                 self._client.set_smart_device_fan_duty(
-                    self._fan_duty, channel=self._config.smart_device_channel
+                    safe_sync, channel=self._config.smart_device_channel
                 )
             )
 
@@ -258,6 +260,7 @@ class MainWindow(QMainWindow):
         self._was_emergency: bool = False
         self._telemetry_worker: Optional[TelemetryWorker] = None
         self._apply_worker: Optional[ApplySettingsWorker] = None
+        self._pending_apply: Optional[tuple[int, bool, bool, bool]] = None
         self._calibrate_worker: Optional[CalibrateFanWorker] = None
         self._suppress_spin_signals: bool = False
         self._force_quit: bool = False
@@ -781,6 +784,14 @@ class MainWindow(QMainWindow):
     def _on_identify_fan(self, channel: str) -> None:
         if channel not in SMART_FAN_CHANNELS:
             return
+        if self._was_emergency or (self._daemon_state and self._daemon_state.emergency_active):
+            self.footer_status.setText("Acil durum aktifken fan tanıma güvenlik nedeniyle engellendi.")
+            return
+        if self._last_liquid_temp is not None and self._last_liquid_temp >= 37.0:
+            self.footer_status.setText(
+                f"Sıvı sıcaklığı yüksek ({self._last_liquid_temp:.1f}°C) — fan tanıma ertelendi."
+            )
+            return
         cmd_path = resolve_command_path(self.state_path.parent if self.state_path else None)
         if self._daemon_state is not None and not self.mock_mode:
             send_daemon_command(
@@ -791,13 +802,22 @@ class MainWindow(QMainWindow):
             self.footer_status.setText(f"Fan tanıma: {channel.upper()} 5 saniye %85 hızında dönüyor.")
         else:
             for ch in SMART_FAN_CHANNELS:
-                self.client.set_smart_device_fan_duty(85 if ch == channel else 40, channel=ch)
+                ch_floor = max(40, self.config.fan_channels[ch].min_duty)
+                self.client.set_smart_device_fan_duty(85 if ch == channel else ch_floor, channel=ch)
             self._last_applied_fan_duty = None
             self.footer_status.setText(f"Fan tanıma: {channel.upper()} 5 saniye %85 hızında dönüyor.")
             QTimer.singleShot(5000, self._poll_telemetry)
 
     def _on_calibrate_fan(self, channel: str) -> None:
         if channel not in SMART_FAN_CHANNELS:
+            return
+        if self._was_emergency or (self._daemon_state and self._daemon_state.emergency_active):
+            self.footer_status.setText("Acil durum aktifken fan kalibrasyonu güvenlik nedeniyle engellendi.")
+            return
+        if self._last_liquid_temp is not None and self._last_liquid_temp >= 37.0:
+            self.footer_status.setText(
+                f"Sıvı sıcaklığı yüksek ({self._last_liquid_temp:.1f}°C) — kalibrasyon ertelendi."
+            )
             return
         if self._daemon_state is not None and not self.mock_mode:
             cmd_path = resolve_command_path(self.state_path.parent if self.state_path else None)
@@ -1027,6 +1047,15 @@ class MainWindow(QMainWindow):
         apply_rgb: bool = False,
     ) -> None:
         if self._apply_worker is not None and self._apply_worker.isRunning():
+            # Never silently drop an emergency 100% or latest user setting while a write is in flight!
+            prev = self._pending_apply
+            if prev is None or emergency or not prev[1]:
+                self._pending_apply = (
+                    fan_duty,
+                    emergency,
+                    turbo,
+                    apply_rgb or (prev[3] if prev else False),
+                )
             return
 
         self._apply_worker = ApplySettingsWorker(
@@ -1051,6 +1080,10 @@ class MainWindow(QMainWindow):
             self.footer_status.setText(f"[{stamp}] {message}")
         else:
             self.footer_status.setText(f"[{stamp}] Uyarı: {message}")
+        if self._pending_apply is not None:
+            fan_duty, emergency, turbo, apply_rgb = self._pending_apply
+            self._pending_apply = None
+            self._dispatch_apply(fan_duty, emergency=emergency, turbo=turbo, apply_rgb=apply_rgb)
 
     def _poll_telemetry(self) -> None:
         if self._telemetry_worker is not None and self._telemetry_worker.isRunning():

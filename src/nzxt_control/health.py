@@ -220,11 +220,13 @@ class HealthMonitor:
         self._pump_degraded_streak: int = 0
         self._high_delta_streak: int = 0
 
-        # Stuck sensor tracking
+        # Stuck sensor tracking (requires sustained high CPU heat to prevent Ryzen idle false-positives)
         self._last_liquid_val: Optional[float] = None
         self._same_liquid_since: float = 0.0
         self._cpu_min_during_same: Optional[float] = None
         self._cpu_max_during_same: Optional[float] = None
+        self._high_cpu_sec_during_same: float = 0.0
+        self._last_eval_ts: Optional[float] = None
 
         # Session statistics
         self.liquid_stats = MetricStats()
@@ -247,6 +249,8 @@ class HealthMonitor:
         self._same_liquid_since = 0.0
         self._cpu_min_during_same = None
         self._cpu_max_during_same = None
+        self._high_cpu_sec_during_same = 0.0
+        self._last_eval_ts = None
         self._fan_zero_streaks.clear()
         self._pump_degraded_streak = 0
         self._high_delta_streak = 0
@@ -345,25 +349,31 @@ class HealthMonitor:
                 score -= 12
                 issues.append(f"Sıvı sıcaklığı ön uyarı eşiğinde ({liquid:.1f}°C >= {self.prewarn_liquid_temp_c:.1f}°C).")
 
-            # 4. Stuck / frozen sensor detection
+            # 4. Stuck / frozen sensor detection (strictly requires sustained CPU heat >= 75°C
+            #    so normal idle Ryzen boost spikes never cause false-positive USB resets)
+            dt_step = max(0.0, min(60.0, ts - self._last_eval_ts)) if self._last_eval_ts is not None else 0.0
+            self._last_eval_ts = ts
             if self._last_liquid_val is None or abs(liquid - self._last_liquid_val) >= 0.05:
                 self._last_liquid_val = liquid
                 self._same_liquid_since = ts
                 self._cpu_min_during_same = sys_temps.cpu_temp_c
                 self._cpu_max_during_same = sys_temps.cpu_temp_c
+                self._high_cpu_sec_during_same = 0.0
             else:
                 if sys_temps.cpu_temp_c is not None:
                     if self._cpu_min_during_same is None or sys_temps.cpu_temp_c < self._cpu_min_during_same:
                         self._cpu_min_during_same = sys_temps.cpu_temp_c
                     if self._cpu_max_during_same is None or sys_temps.cpu_temp_c > self._cpu_max_during_same:
                         self._cpu_max_during_same = sys_temps.cpu_temp_c
+                    if sys_temps.cpu_temp_c >= 75.0:
+                        self._high_cpu_sec_during_same += dt_step
                 frozen_sec = ts - self._same_liquid_since
                 cpu_swing = (
                     (self._cpu_max_during_same - self._cpu_min_during_same)
                     if self._cpu_min_during_same is not None and self._cpu_max_during_same is not None
                     else 0.0
                 )
-                if frozen_sec >= 180.0 and cpu_swing >= 25.0:
+                if frozen_sec >= 300.0 and cpu_swing >= 30.0 and self._high_cpu_sec_during_same >= 90.0:
                     stuck_sensor = True
                     score -= 20
                     issues.append(

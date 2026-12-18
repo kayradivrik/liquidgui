@@ -21,6 +21,14 @@ if (( SAFE_STARTUP_FAN_DUTY < 30 )); then
     SAFE_STARTUP_FAN_DUTY=30
 fi
 
+# Tek-yazıcı USB HID kilidi: daemon ile aynı kilit dosyasını paylaşarak USB çakışmasını önle
+LOCK_FILE="/run/nzxt-control/liquidctl.lock"
+if command -v flock >/dev/null 2>&1 && [[ -d /run/nzxt-control && -w /run/nzxt-control ]]; then
+    exec 9>"${LOCK_FILE}"
+    chmod 664 "${LOCK_FILE}" 2>/dev/null || true
+    flock -w 10 9 || true
+fi
+
 echo "[nzxt-failsafe] Cihazlar başlatılıyor (liquidctl initialize all)..."
 "${LIQUIDCTL_BIN}" initialize all || true
 

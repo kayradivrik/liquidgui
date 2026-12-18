@@ -76,10 +76,26 @@ RGB_MODE_MAP: Dict[str, RgbModeSpec] = {m.key: m for m in RGB_MODES}
 DYNAMIC_THERMAL_MODES = ("liquid-temp", "cpu-temp", "gpu-temp")
 
 KRAKEN_MAX_SUPER_FIXED_LEDS = 8
+KRAKEN_LOGO_MAX_SUPER_FIXED_LEDS = 1
 SMART_MAX_SUPER_FIXED_LEDS = 40
 
 # Kraken-only effects not supported on Smart Device V2
 KRAKEN_ONLY_MODES = {"tai-chi", "water-cooler", "loading", "wings"}
+
+# Modes safely supported by Kraken X2/X3 single-LED `logo` channel in liquidctl
+KRAKEN_LOGO_SUPPORTED_MODES = {
+    "liquid-temp",
+    "cpu-temp",
+    "gpu-temp",
+    "fixed",
+    "super-fixed",
+    "breathing",
+    "super-breathing",
+    "fading",
+    "pulse",
+    "spectrum-wave",
+    "off",
+}
 
 KRAKEN_RGB_CHANNELS: Tuple[Tuple[str, str], ...] = (
     ("sync", "Kraken Tümü (Halka + Logo)"),
@@ -110,6 +126,17 @@ def scale_hex_brightness(hex_color: str, brightness_pct: int) -> str:
     g = int(round(int(clean[2:4], 16) * factor))
     b = int(round(int(clean[4:6], 16) * factor))
     return f"{r:02x}{g:02x}{b:02x}"
+
+
+def rgb_color_distance(hex_a: str, hex_b: str) -> int:
+    """Manhattan RGB distance (0..765) used to filter negligible thermal RGB shifts."""
+    a = normalize_hex_color(hex_a)
+    b = normalize_hex_color(hex_b)
+    return (
+        abs(int(a[0:2], 16) - int(b[0:2], 16))
+        + abs(int(a[2:4], 16) - int(b[2:4], 16))
+        + abs(int(a[4:6], 16) - int(b[4:6], 16))
+    )
 
 
 def temp_to_hex_color(
@@ -208,10 +235,22 @@ class RgbChannelConfig:
     direction: str = "forward"
     brightness: int = 100
 
-    def sanitized(self, allow_kraken_only: bool = True) -> "RgbChannelConfig":
+    def sanitized(
+        self,
+        allow_kraken_only: bool = True,
+        is_kraken_logo: bool = False,
+    ) -> "RgbChannelConfig":
         mode = self.mode if self.mode in RGB_MODE_MAP else "fixed"
         if not allow_kraken_only and mode in KRAKEN_ONLY_MODES:
             mode = "breathing"
+        if is_kraken_logo and mode not in KRAKEN_LOGO_SUPPORTED_MODES:
+            # Map unsupported multi-LED ring effects cleanly onto safe single-LED logo equivalents
+            if "rainbow" in mode:
+                mode = "spectrum-wave"
+            elif mode in ("candle", "starry-night"):
+                mode = "pulse"
+            else:
+                mode = "breathing"
         spec = RGB_MODE_MAP[mode]
 
         speed = self.speed if self.speed in VALID_RGB_SPEEDS else "normal"
@@ -220,7 +259,10 @@ class RgbChannelConfig:
 
         max_colors = spec.max_colors
         if mode == "super-fixed":
-            max_colors = KRAKEN_MAX_SUPER_FIXED_LEDS if allow_kraken_only else SMART_MAX_SUPER_FIXED_LEDS
+            if is_kraken_logo:
+                max_colors = KRAKEN_LOGO_MAX_SUPER_FIXED_LEDS
+            else:
+                max_colors = KRAKEN_MAX_SUPER_FIXED_LEDS if allow_kraken_only else SMART_MAX_SUPER_FIXED_LEDS
 
         norm_colors = [normalize_hex_color(c) for c in (self.colors or []) if c]
         if max_colors == 0:
@@ -253,16 +295,21 @@ class RgbChannelConfig:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any], allow_kraken_only: bool = True) -> "RgbChannelConfig":
+    def from_dict(
+        cls,
+        data: Dict[str, Any],
+        allow_kraken_only: bool = True,
+        is_kraken_logo: bool = False,
+    ) -> "RgbChannelConfig":
         if not isinstance(data, dict):
-            return cls().sanitized(allow_kraken_only=allow_kraken_only)
+            return cls().sanitized(allow_kraken_only=allow_kraken_only, is_kraken_logo=is_kraken_logo)
         return cls(
             mode=str(data.get("mode", "fixed")),
             colors=list(data.get("colors", ["00d4ff"])),
             speed=str(data.get("speed", "normal")),
             direction=str(data.get("direction", "forward")),
             brightness=int(data.get("brightness", 100)),
-        ).sanitized(allow_kraken_only=allow_kraken_only)
+        ).sanitized(allow_kraken_only=allow_kraken_only, is_kraken_logo=is_kraken_logo)
 
 
 @dataclass
@@ -299,8 +346,8 @@ class RgbLightingConfig:
             enabled=bool(self.enabled),
             emergency_red_alert=bool(self.emergency_red_alert),
             kraken_sync=bool(self.kraken_sync),
-            kraken_ring=self.kraken_ring.sanitized(allow_kraken_only=True),
-            kraken_logo=self.kraken_logo.sanitized(allow_kraken_only=True),
+            kraken_ring=self.kraken_ring.sanitized(allow_kraken_only=True, is_kraken_logo=False),
+            kraken_logo=self.kraken_logo.sanitized(allow_kraken_only=True, is_kraken_logo=True),
             smart_sync=bool(self.smart_sync),
             smart_led1=self.smart_led1.sanitized(allow_kraken_only=False),
             smart_led2=self.smart_led2.sanitized(allow_kraken_only=False),
@@ -342,7 +389,9 @@ class RgbLightingConfig:
                 data.get("kraken_ring", defaults.kraken_ring.to_dict()), allow_kraken_only=True
             ),
             kraken_logo=RgbChannelConfig.from_dict(
-                data.get("kraken_logo", defaults.kraken_logo.to_dict()), allow_kraken_only=True
+                data.get("kraken_logo", defaults.kraken_logo.to_dict()),
+                allow_kraken_only=True,
+                is_kraken_logo=True,
             ),
             smart_sync=bool(data.get("smart_sync", defaults.smart_sync)),
             smart_led1=RgbChannelConfig.from_dict(

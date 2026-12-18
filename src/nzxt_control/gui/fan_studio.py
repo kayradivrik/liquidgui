@@ -142,8 +142,8 @@ class _ChannelCard(QFrame):
                 self.spin.setPrefix("")
                 self.spin.setSuffix(" %")
             else:
-                self.slider.setRange(-25, 35)
-                self.spin.setRange(-25, 35)
+                self.slider.setRange(-15, 30)
+                self.spin.setRange(-15, 30)
                 self.spin.setPrefix("+")
                 self.spin.setSuffix(" %")
         finally:

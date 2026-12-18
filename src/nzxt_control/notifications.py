@@ -90,11 +90,25 @@ class NotificationManager:
         return sent
 
     def _play_alarm_sound(self) -> bool:
-        """Best-effort emergency beep via PipeWire/PulseAudio/libcanberra (never blocks or raises)."""
-        canberra = shutil.which("canberra-gtk-play")
-        if canberra and os.geteuid() != 0:
-            if self._run_cmd([canberra, "-i", "dialog-warning"]):
+        """Non-blocking emergency beep via PipeWire/PulseAudio/libcanberra (never blocks daemon loop)."""
+        if os.geteuid() == 0:
+            return False
+
+        def _spawn(cmd: list[str]) -> bool:
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
                 return True
+            except OSError:
+                return False
+
+        canberra = shutil.which("canberra-gtk-play")
+        if canberra and _spawn([canberra, "-i", "dialog-warning"]):
+            return True
 
         sound_file = next((p for p in SYSTEM_ALARM_SOUNDS if Path(p).exists()), None)
         if not sound_file:
@@ -102,9 +116,8 @@ class NotificationManager:
 
         for player in ("pw-play", "paplay"):
             bin_path = shutil.which(player)
-            if bin_path and os.geteuid() != 0:
-                if self._run_cmd([bin_path, sound_file]):
-                    return True
+            if bin_path and _spawn([bin_path, sound_file]):
+                return True
         return False
 
     def _broadcast_to_user_sessions(

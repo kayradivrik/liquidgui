@@ -41,6 +41,8 @@ GPU_HWMON_LABELS = ("edge", "junction", "gpu", "temp1")
 _prev_proc_stat: Optional[tuple[int, int]] = None
 _prev_net_bytes: Optional[tuple[float, int, int]] = None
 _cached_cpu_model: Optional[str] = None
+_nvidia_fail_streak: int = 0
+_nvidia_backoff_until: float = 0.0
 
 
 @dataclass
@@ -384,6 +386,7 @@ def _read_gpu_extended(
     hwmon_root: Path = Path("/sys/class/hwmon"),
 ) -> dict[str, object]:
     """Read NVIDIA GPU telemetry (temp, load %, MHz, W, VRAM) or fallback to AMD hwmon."""
+    global _nvidia_fail_streak, _nvidia_backoff_until
     result: dict[str, object] = {
         "temp": None,
         "name": "",
@@ -396,8 +399,9 @@ def _read_gpu_extended(
     }
     nvidia_smi = shutil.which("nvidia-smi")
     nvidia_err: Optional[str] = None
+    now_m = time.monotonic()
 
-    if nvidia_smi:
+    if nvidia_smi and now_m >= _nvidia_backoff_until:
         try:
             proc = subprocess.run(
                 [
@@ -416,6 +420,8 @@ def _read_gpu_extended(
                 if len(parts) >= 2:
                     t_val = _parse_optional_float(parts[1])
                     if t_val is not None:
+                        _nvidia_fail_streak = 0
+                        _nvidia_backoff_until = 0.0
                         result["name"] = parts[0]
                         result["temp"] = round(t_val, 1)
                         if len(parts) >= 3:
@@ -441,8 +447,14 @@ def _read_gpu_extended(
             nvidia_err = "nvidia-smi zaman aşımına uğradı"
         except (OSError, ValueError) as exc:
             nvidia_err = f"nvidia-smi hatası: {exc}"
-    else:
+
+        _nvidia_fail_streak += 1
+        if _nvidia_fail_streak >= 3:
+            _nvidia_backoff_until = now_m + 60.0
+    elif not nvidia_smi:
         nvidia_err = "nvidia-smi bulunamadı"
+    else:
+        nvidia_err = "nvidia-smi geçici bekleme modunda (ardışık hata)"
 
     hw_temp, hw_src = read_gpu_temp_hwmon(hwmon_root=hwmon_root)
     if hw_temp is not None:

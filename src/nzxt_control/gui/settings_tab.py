@@ -196,16 +196,17 @@ class SettingsTabWidget(QWidget):
         a_grid.addWidget(self.test_notif_btn, 1, 1)
         a_grid.addWidget(self.autostart_cb, 2, 0, 1, 2)
 
-        # Threshold spinboxes
+        # Threshold spinboxes (hard ceiling 40.0°C; pre-warning strictly below emergency)
         self.prewarn_spin = QDoubleSpinBox()
-        self.prewarn_spin.setRange(32.0, 39.5)
+        self.prewarn_spin.setRange(32.0, 38.5)
         self.prewarn_spin.setSingleStep(0.5)
         self.prewarn_spin.setSuffix(" °C")
 
         self.emerg_spin = QDoubleSpinBox()
-        self.emerg_spin.setRange(36.0, 42.0)
+        self.emerg_spin.setRange(36.0, 40.0)
         self.emerg_spin.setSingleStep(0.5)
         self.emerg_spin.setSuffix(" °C")
+        self.emerg_spin.valueChanged.connect(self._on_emerg_temp_changed)
 
         self.gpu_boost_spin = QDoubleSpinBox()
         self.gpu_boost_spin.setRange(70.0, 95.0)
@@ -284,6 +285,12 @@ class SettingsTabWidget(QWidget):
         self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self.apply_settings_requested.emit)
         outer.addWidget(self.apply_btn)
+
+    def _on_emerg_temp_changed(self, value: float) -> None:
+        max_prewarn = round(max(32.0, value - 1.5), 1)
+        self.prewarn_spin.setMaximum(max_prewarn)
+        if self.prewarn_spin.value() > max_prewarn:
+            self.prewarn_spin.setValue(max_prewarn)
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         if not self._suppress:

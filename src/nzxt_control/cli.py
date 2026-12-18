@@ -260,8 +260,9 @@ def handle_cli_args(argv: list[str]) -> Optional[int]:
 
     if args.turbo is not None:
         cmd_path = resolve_command_path(args.state_path.parent if args.state_path else None)
-        ok = send_daemon_command("turbo", {"duration_sec": max(10, args.turbo)}, command_path=cmd_path)
-        print(f"Turbo %100 ({max(10, args.turbo)}sn) komutu {'iletildi' if ok else 'iletilemedi'}.")
+        clamped_sec = max(10, min(1800, args.turbo))
+        ok = send_daemon_command("turbo", {"duration_sec": clamped_sec}, command_path=cmd_path)
+        print(f"Turbo %100 ({clamped_sec}sn) komutu {'iletildi' if ok else 'iletilemedi'}.")
         return 0 if ok else 1
 
     if args.cancel_turbo:

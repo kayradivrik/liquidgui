@@ -179,9 +179,12 @@ class TurboTimer:
     def __init__(self) -> None:
         self._expires_at: float = 0.0
 
+    MAX_TURBO_DURATION_SEC: float = 1800.0  # 30-minute cap to avoid unnecessary 100% wear
+
     def activate(self, duration_sec: float = 300.0, now: Optional[float] = None) -> None:
         ts = time.monotonic() if now is None else now
-        self._expires_at = ts + max(10.0, float(duration_sec))
+        clamped = max(10.0, min(self.MAX_TURBO_DURATION_SEC, float(duration_sec)))
+        self._expires_at = ts + clamped
 
     def cancel(self) -> None:
         self._expires_at = 0.0

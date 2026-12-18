@@ -125,10 +125,16 @@ class TestAdvancedFeatures(unittest.TestCase):
         self.assertGreaterEqual(a3.recommended_fan_boost_pct, 25)
         self.assertLess(a3.score, 60)
 
-        # Stuck sensor detection (same liquid temp for >= 180s while CPU swings >= 25°C)
+        # Stuck sensor detection: brief idle spike must NOT false-trigger; sustained >=75°C load over >=300s MUST trigger
         hm2 = HealthMonitor()
         hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=40.0), now=1000.0)
-        stuck = hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=72.0), now=1200.0)
+        # Brief 1-sample spike to 68°C after 200s -> must NOT trigger false USB reset!
+        not_stuck = hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=68.0), now=1200.0)
+        self.assertFalse(not_stuck.stuck_sensor)
+        # Sustained 80°C load across 300s with completely frozen liquid temp -> MUST trigger!
+        hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=80.0), now=1250.0)
+        hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=80.0), now=1300.0)
+        stuck = hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=80.0), now=1350.0)
         self.assertTrue(stuck.stuck_sensor)
 
     def test_daemon_gamemode_turbo_command_and_waybar_json(self) -> None:
@@ -305,10 +311,13 @@ class TestAdvancedFeatures(unittest.TestCase):
             return snap
 
         client.get_status = flaky_low_pwm_status  # type: ignore[method-assign]
-        cal = client.calibrate_fan_min_start("fan1", settle_sec=0.0)
+        beats: list[str] = []
+        cal = client.calibrate_fan_min_start("fan1", settle_sec=0.0, heartbeat_cb=beats.append)
         self.assertTrue(cal.success)
-        self.assertEqual(cal.recommended_min_duty, 35)
-        self.assertGreaterEqual(client._channel_duties["fan1"], 50)  # Restored safely after test
+        # Lowest stable spin was 35% + 5% dust/aging safety margin = 40%
+        self.assertEqual(cal.recommended_min_duty, 40)
+        self.assertGreaterEqual(len(beats), 3)
+        self.assertGreaterEqual(client._channel_duties["fan1"], 55)  # Restored safely after test
 
         # FanChannelConfig honors calibrated min_duty floor
         fcfg = FanChannelConfig(label="DC Fan", mode="curve", offset_pct=-10, min_duty=35).sanitized()
@@ -348,10 +357,135 @@ class TestAdvancedFeatures(unittest.TestCase):
 
             send_daemon_command("calibrate_fan", {"channel": "fan2", "settle_sec": 0.0}, command_path=cmd_path)
             st = daemon.tick()
-            self.assertEqual(daemon.config.fan_channels["fan2"].min_duty, 40)
+            # Lowest stable spin was 40% + 5% dust/aging safety margin = 45%
+            self.assertEqual(daemon.config.fan_channels["fan2"].min_duty, 45)
             reloaded = load_config(cfg_path)
-            self.assertEqual(reloaded.fan_channels["fan2"].min_duty, 40)
+            self.assertEqual(reloaded.fan_channels["fan2"].min_duty, 45)
             self.assertTrue(any("FAN2 kalibre edildi" in str(e.get("message", "")) for e in st.recent_events))
+
+    def test_hardware_longevity_and_anti_stress_safeguards(self) -> None:
+        from nzxt_control.rgb import RgbChannelConfig, RgbLightingConfig
+
+        # 1. Kraken Logo rejects unsupported multi-LED ring effects & caps super-fixed to 1 LED
+        logo_bad = RgbChannelConfig(mode="marquee-4", colors=["ff0000"]).sanitized(
+            allow_kraken_only=True, is_kraken_logo=True
+        )
+        self.assertEqual(logo_bad.mode, "breathing")
+        logo_sf = RgbChannelConfig(mode="super-fixed", colors=["ff0000"] * 8).sanitized(
+            allow_kraken_only=True, is_kraken_logo=True
+        )
+        self.assertEqual(len(logo_sf.colors), 1)
+
+        # 2. Config hard limits: emergency_temp <= 40.0°C, prewarn <= emergency - 1.5°C, poll >= 1.5s
+        unsafe_cfg = ControlConfig(emergency_temp_c=45.0, poll_interval_sec=0.2)
+        unsafe_cfg.automation.prewarn_temp_c = 39.5
+        unsafe_cfg.emergency_temp_c = 37.0
+        clean_cfg = unsafe_cfg.sanitized()
+        self.assertLessEqual(clean_cfg.emergency_temp_c, 40.0)
+        self.assertLessEqual(clean_cfg.automation.prewarn_temp_c, clean_cfg.emergency_temp_c - 1.5)
+        self.assertGreaterEqual(clean_cfg.poll_interval_sec, 1.5)
+
+        # 3. TurboTimer caps excessive durations at 1800s (30 min)
+        tt = TurboTimer()
+        tt.activate(999999.0, now=100.0)
+        self.assertLessEqual(tt.remaining_sec(now=100.0), 1800)
+
+        # 4. Fixed/offset fan channel never starves radiator at >= 38°C liquid temp
+        fixed_low = FanChannelConfig(label="Rad", mode="fixed", fixed_duty=35).sanitized()
+        self.assertGreaterEqual(fixed_low.compute_duty(85, liquid_temp_c=38.2), 85)
+
+        # 5. Calibration refuses to start when liquid temp >= 37°C
+        hot_client = MockLiquidctlClient()
+        hot_client.set_simulated_liquid_temp(38.0)
+        refused = hot_client.calibrate_fan_min_start("fan1", settle_sec=0.0)
+        self.assertFalse(refused.success)
+
+        # 6. Daemon safeguards: sync min_duty floor, no emergency USB flood, no redundant curve flash, no RGB spam
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            cmd_path = Path(tmp) / "command.json"
+
+            cfg = ControlConfig()
+            cfg.apply_profile("silent")  # 25°C -> 30% fan
+            cfg.smart_device_per_channel = False
+            cfg.fan_channels["fan2"].min_duty = 45
+            cfg.rgb = RgbLightingConfig(
+                enabled=True,
+                kraken_sync=True,
+                kraken_ring=RgbChannelConfig(mode="cpu-temp", colors=["00d4ff"]),
+                smart_sync=True,
+                smart_led1=RgbChannelConfig(mode="cpu-temp", colors=["00d4ff"]),
+            )
+            save_config(cfg, cfg_path)
+
+            client = MockLiquidctlClient()
+            client.set_simulated_liquid_temp(25.0)
+            pump_writes = 0
+            emerg_writes = 0
+            rgb_writes = 0
+
+            orig_pump = client.set_kraken_pump_curve
+            orig_emerg = client.apply_emergency_full_speed
+            orig_k_rgb = client.set_kraken_color
+
+            def count_pump(c):
+                nonlocal pump_writes
+                pump_writes += 1
+                return orig_pump(c)
+
+            def count_emerg(**kw):
+                nonlocal emerg_writes
+                emerg_writes += 1
+                return orig_emerg(**kw)
+
+            def count_rgb(*a, **kw):
+                nonlocal rgb_writes
+                rgb_writes += 1
+                return orig_k_rgb(*a, **kw)
+
+            client.set_kraken_pump_curve = count_pump  # type: ignore[method-assign]
+            client.apply_emergency_full_speed = count_emerg  # type: ignore[method-assign]
+            client.set_kraken_color = count_rgb  # type: ignore[method-assign]
+
+            cpu_vals = [45.0]
+            daemon = CoolingDaemon(
+                config_path=cfg_path,
+                state_path=state_path,
+                command_path=cmd_path,
+                client=client,
+                initialize_on_start=False,
+                notifications=MagicMock(),
+                sys_temps_reader=lambda: SystemTemps(cpu_temp_c=cpu_vals[0]),
+                kernel_warnings_reader=lambda: [],
+                process_list_reader=lambda: [],
+            )
+
+            # Sync mode MUST respect fan2's calibrated 45% min_duty even in silent profile (30%)!
+            daemon.tick()
+            self.assertEqual(client._fan_duty, 45)
+            self.assertEqual(pump_writes, 1)
+
+            # Rapid CPU temp fluctuations inside 6s window must NOT spam RGB USB writes!
+            initial_rgb = rgb_writes
+            cpu_vals[0] = 65.0
+            daemon.tick()
+            cpu_vals[0] = 80.0
+            daemon.tick()
+            self.assertEqual(rgb_writes, initial_rgb)
+
+            # identify_fan must NOT drop fan2 below its calibrated 45% min_duty
+            send_daemon_command("identify_fan", {"channel": "fan1", "duration_sec": 5}, command_path=cmd_path)
+            daemon.tick()
+            self.assertEqual(client._channel_duties["fan1"], 85)
+            self.assertEqual(client._channel_duties["fan2"], 45)
+
+            # Emergency full speed writes ONCE on entry, not every 2s tick!
+            client.set_simulated_liquid_temp(41.5)
+            daemon.tick()
+            daemon.tick()
+            daemon.tick()
+            self.assertEqual(emerg_writes, 1)
 
 
 if __name__ == "__main__":

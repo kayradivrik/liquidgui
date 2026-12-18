@@ -12,7 +12,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from .rgb import (
     DYNAMIC_THERMAL_MODES,
@@ -416,60 +416,130 @@ class LiquidctlClient:
         self,
         channel: str,
         settle_sec: float = 2.0,
-        min_stable_rpm: int = 300,
+        min_stable_rpm: int = 350,
+        heartbeat_cb: Optional[Callable[[str], None]] = None,
+        abort_temp_c: float = 37.0,
     ) -> FanCalibrationResult:
-        """Safely probe minimum stable spin duty (30%..50%, never 0%) on a Smart Device V2 channel."""
+        """Safely probe minimum stable spin duty (50% down to 30%, never 0%) on Smart Device V2.
+
+        Hardware-safety guarantees:
+        - Refuses to start if liquid temperature >= abort_temp_c or pump reports 0 RPM.
+        - Steps DOWNWARD (50 -> 45 -> 40 -> 35 -> 30) and stops immediately on first stall/low-RPM
+          so the fan motor is not repeatedly stalled or rattled.
+        - Adds a +5% dust/aging safety margin (clamped to [MIN_FAN_DUTY, 55]).
+        - Monitors liquid temperature & pump RPM at every step; aborts immediately to 100% if hot.
+        - Calls `heartbeat_cb` at every step so systemd WatchdogSec=30 never trips.
+        - Always restores fan to safe >= 55% in a `finally` block.
+        """
         chan = channel.lower()
         idx_map = {"fan1": 0, "fan2": 1, "fan3": 2}
         if chan not in idx_map:
             return FanCalibrationResult(chan, False, MIN_FAN_DUTY, None, f"Geçersiz kanal: {channel}")
         fan_idx = idx_map[chan]
 
-        def _read_channel_rpm() -> Optional[int]:
+        def _ping(msg: str) -> None:
+            if heartbeat_cb is not None:
+                try:
+                    heartbeat_cb(msg)
+                except Exception:
+                    pass
+
+        def _read_status() -> tuple[Optional[int], Optional[float], Optional[int]]:
             snap = self.get_status()
-            if snap.smart_device and fan_idx < len(snap.smart_device.fans):
-                return snap.smart_device.fans[fan_idx].rpm
-            return None
+            rpm = (
+                snap.smart_device.fans[fan_idx].rpm
+                if snap.smart_device and fan_idx < len(snap.smart_device.fans)
+                else None
+            )
+            liq = snap.kraken.liquid_temp_c if snap.kraken else None
+            p_rpm = snap.kraken.pump_rpm if snap.kraken else None
+            return rpm, liq, p_rpm
 
-        # Step 1: Verify the channel has an active spinning fan at safe 55%
-        spin_res = self.set_smart_device_fan_duty(55, channel=chan)
-        if not spin_res.success:
-            return FanCalibrationResult(chan, False, MIN_FAN_DUTY, None, spin_res.message)
-        if settle_sec > 0:
-            time.sleep(settle_sec)
-
-        baseline_rpm = _read_channel_rpm()
-        if baseline_rpm is None or baseline_rpm < 150:
+        # Pre-flight thermal & pump health check
+        _ping(f"{chan.upper()} kalibrasyon ön kontrolü...")
+        _, pre_liq, pre_pump = _read_status()
+        if pre_pump is not None and pre_pump <= 0:
+            return FanCalibrationResult(
+                chan, False, MIN_FAN_DUTY, None, "Pompa 0 RPM iken kalibrasyon güvenlik nedeniyle engellendi."
+            )
+        if pre_liq is not None and pre_liq >= abort_temp_c:
             return FanCalibrationResult(
                 chan,
                 False,
                 MIN_FAN_DUTY,
-                baseline_rpm,
-                f"{chan.upper()} kanalında dönen fan algılanmadı (55% hızda RPM={baseline_rpm}).",
+                None,
+                f"Sıvı sıcaklığı yüksek ({pre_liq:.1f}°C >= {abort_temp_c:.0f}°C) — kalibrasyon güvenlik nedeniyle ertelendi.",
             )
 
-        # Step 2: Test safe low duties (30%, 35%, 40%, 45%, 50%) to find rattle/stall-free floor
+        thermal_aborted = False
         chosen_duty = 50
-        chosen_rpm = baseline_rpm
-        for test_duty in (30, 35, 40, 45, 50):
-            self.set_smart_device_fan_duty(test_duty, channel=chan)
+        try:
+            # Step 1: Verify the channel has an active spinning fan at safe 55%
+            spin_res = self.set_smart_device_fan_duty(55, channel=chan)
+            if not spin_res.success:
+                return FanCalibrationResult(chan, False, MIN_FAN_DUTY, None, spin_res.message)
             if settle_sec > 0:
                 time.sleep(settle_sec)
-            rpm = _read_channel_rpm()
-            if rpm is not None and rpm >= min_stable_rpm:
-                chosen_duty = test_duty
-                chosen_rpm = rpm
-                break
 
-        # Step 3: Always leave fan spinning safely at >= 50% after calibration
-        self.set_smart_device_fan_duty(max(50, chosen_duty), channel=chan)
-        return FanCalibrationResult(
-            channel=chan,
-            success=True,
-            recommended_min_duty=chosen_duty,
-            measured_rpm=chosen_rpm,
-            message=f"{chan.upper()} kalibre edildi: Güvenli minimum kalkış %{chosen_duty} ({chosen_rpm} RPM).",
-        )
+            baseline_rpm, liq_now, p_rpm_now = _read_status()
+            if (p_rpm_now is not None and p_rpm_now <= 0) or (liq_now is not None and liq_now >= abort_temp_c + 1.5):
+                thermal_aborted = True
+                return FanCalibrationResult(
+                    chan, False, MIN_FAN_DUTY, baseline_rpm, "Kalibrasyon sırasında sıcaklık/pompa alarmı — iptal edildi!"
+                )
+            if baseline_rpm is None or baseline_rpm < 150:
+                return FanCalibrationResult(
+                    chan,
+                    False,
+                    MIN_FAN_DUTY,
+                    baseline_rpm,
+                    f"{chan.upper()} kanalında dönen fan algılanmadı (%55 hızda RPM={baseline_rpm}).",
+                )
+
+            # Step 2: Step DOWN from 50% -> 30% so we stop immediately before motor stalls
+            lowest_stable_duty = 55
+            lowest_stable_rpm = baseline_rpm
+            for test_duty in (50, 45, 40, 35, 30):
+                _ping(f"{chan.upper()} kalibre ediliyor (%{test_duty})...")
+                self.set_smart_device_fan_duty(test_duty, channel=chan)
+                if settle_sec > 0:
+                    time.sleep(settle_sec)
+                rpm, liq_now, p_rpm_now = _read_status()
+                if (p_rpm_now is not None and p_rpm_now <= 0) or (
+                    liq_now is not None and liq_now >= abort_temp_c + 1.5
+                ):
+                    thermal_aborted = True
+                    return FanCalibrationResult(
+                        chan,
+                        False,
+                        MIN_FAN_DUTY,
+                        rpm,
+                        f"Kalibrasyon sırasında sıcaklık yükseldi ({liq_now}°C) — fan %100 güvenliğe alındı!",
+                    )
+                if rpm is not None and rpm >= min_stable_rpm:
+                    lowest_stable_duty = test_duty
+                    lowest_stable_rpm = rpm
+                else:
+                    # Stop stepping down immediately and kickstart back to 55% to prevent stall/rattle
+                    self.set_smart_device_fan_duty(55, channel=chan)
+                    break
+
+            # Add +5% safety margin for fan aging/dust (if 30% was already well above min_stable_rpm, keep 30%..55%)
+            margin = 0 if (lowest_stable_duty == MIN_FAN_DUTY and lowest_stable_rpm >= min_stable_rpm + 150) else 5
+            chosen_duty = max(MIN_FAN_DUTY, min(55, lowest_stable_duty + margin))
+            return FanCalibrationResult(
+                channel=chan,
+                success=True,
+                recommended_min_duty=chosen_duty,
+                measured_rpm=lowest_stable_rpm,
+                message=(
+                    f"{chan.upper()} kalibre edildi: Güvenli minimum kalkış %{chosen_duty} "
+                    f"(en düşük kararlı ölçüm %{lowest_stable_duty} @ {lowest_stable_rpm} RPM)."
+                ),
+            )
+        finally:
+            restore_duty = MAX_DUTY if thermal_aborted else max(55, chosen_duty)
+            self.set_smart_device_fan_duty(restore_duty, channel=chan)
 
     def apply_emergency_full_speed(self, has_kraken_direct_fan: bool = False) -> List[CommandResult]:
         """Force 100% speed on Kraken pump (and direct fan if present) and Smart Device V2."""
@@ -490,8 +560,12 @@ class LiquidctlClient:
         cpu_temp_c: Optional[float] = None,
         gpu_temp_c: Optional[float] = None,
         allow_kraken_only: bool = True,
+        is_kraken_logo: bool = False,
     ) -> List[str]:
-        clean = channel_cfg.sanitized(allow_kraken_only=allow_kraken_only)
+        clean = channel_cfg.sanitized(
+            allow_kraken_only=allow_kraken_only,
+            is_kraken_logo=is_kraken_logo,
+        )
         mode = clean.mode
 
         if mode in DYNAMIC_THERMAL_MODES:
@@ -531,6 +605,7 @@ class LiquidctlClient:
             cpu_temp_c=cpu_temp_c,
             gpu_temp_c=gpu_temp_c,
             allow_kraken_only=True,
+            is_kraken_logo=(chan == "logo"),
         )
         code, out, err = self._run(args)
         if code == 0:
@@ -728,6 +803,7 @@ class MockLiquidctlClient(LiquidctlClient):
             cpu_temp_c=cpu_temp_c,
             gpu_temp_c=gpu_temp_c,
             allow_kraken_only=True,
+            is_kraken_logo=(channel == "logo"),
         )
         self._applied_rgb[f"kraken:{channel}"] = args
         return CommandResult(True, f"[Simülasyon] Kraken ({channel}) RGB uygulandı.", ["liquidctl", *args])

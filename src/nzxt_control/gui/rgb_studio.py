@@ -34,6 +34,8 @@ from PyQt6.QtWidgets import (
 
 from ..rgb import (
     DYNAMIC_THERMAL_MODES,
+    KRAKEN_LOGO_MAX_SUPER_FIXED_LEDS,
+    KRAKEN_LOGO_SUPPORTED_MODES,
     KRAKEN_MAX_SUPER_FIXED_LEDS,
     KRAKEN_ONLY_MODES,
     RGB_DIRECTIONS,
@@ -565,10 +567,12 @@ class RgbStudioWidget(QWidget):
     def _is_kraken_channel(self, key: str) -> bool:
         return key.startswith("kraken_")
 
-    def _populate_mode_combo(self, is_kraken: bool) -> None:
+    def _populate_mode_combo(self, is_kraken: bool, is_kraken_logo: bool = False) -> None:
         self.mode_combo.clear()
         for spec in RGB_MODES:
             if not is_kraken and spec.key in KRAKEN_ONLY_MODES:
+                continue
+            if is_kraken_logo and spec.key not in KRAKEN_LOGO_SUPPORTED_MODES:
                 continue
             self.mode_combo.addItem(spec.label, spec.key)
 
@@ -582,8 +586,12 @@ class RgbStudioWidget(QWidget):
         self._suppress = True
         try:
             is_kraken = self._is_kraken_channel(self._selected_channel)
-            self._populate_mode_combo(is_kraken)
-            ch = self._current_channel_cfg().sanitized(allow_kraken_only=is_kraken)
+            is_logo = self._selected_channel == "kraken_logo"
+            self._populate_mode_combo(is_kraken, is_kraken_logo=is_logo)
+            ch = self._current_channel_cfg().sanitized(
+                allow_kraken_only=is_kraken,
+                is_kraken_logo=is_logo,
+            )
             setattr(self._rgb, self._selected_channel, ch)
 
             m_idx = self.mode_combo.findData(ch.mode)
@@ -606,8 +614,15 @@ class RgbStudioWidget(QWidget):
     def _refresh_mode_constraints(self, ch: RgbChannelConfig) -> None:
         spec = RGB_MODE_MAP[ch.mode]
         is_kraken = self._is_kraken_channel(self._selected_channel)
+        is_logo = self._selected_channel == "kraken_logo"
         is_per_led = ch.mode == "super-fixed"
-        max_c = (KRAKEN_MAX_SUPER_FIXED_LEDS if is_kraken else SMART_MAX_SUPER_FIXED_LEDS) if is_per_led else spec.max_colors
+        if is_per_led:
+            if is_logo:
+                max_c = KRAKEN_LOGO_MAX_SUPER_FIXED_LEDS
+            else:
+                max_c = KRAKEN_MAX_SUPER_FIXED_LEDS if is_kraken else SMART_MAX_SUPER_FIXED_LEDS
+        else:
+            max_c = spec.max_colors
 
         self.speed_combo.setEnabled(spec.supports_speed)
         self.dir_combo.setEnabled(spec.supports_direction)
@@ -655,8 +670,13 @@ class RgbStudioWidget(QWidget):
             self._update_brush_button()
 
     def _rebuild_per_led_grid(self, ch: RgbChannelConfig, max_leds: int) -> None:
-        # Populate valid LED count presets (8 for Kraken; 8..40 for Smart Device V2)
-        options = [8] if max_leds <= 8 else [8, 10, 16, 20, 30, 40]
+        # Populate valid LED count presets (1 for Kraken logo, 8 for Kraken ring, 8..40 for Smart Device V2)
+        if max_leds <= 1:
+            options = [1]
+        elif max_leds <= 8:
+            options = [8]
+        else:
+            options = [8, 10, 16, 20, 30, 40]
         cur_len = len(ch.colors)
         if cur_len not in options:
             target_len = min(options, key=lambda n: abs(n - max(8, cur_len)))

@@ -56,6 +56,7 @@ from .rgb import (
     DYNAMIC_THERMAL_MODES,
     RGB_PRESETS,
     RgbLightingConfig,
+    rgb_color_distance,
     temp_to_hex_color,
 )
 from .safety import (
@@ -86,6 +87,11 @@ LOGGER = logging.getLogger("nzxt_control.daemon")
 
 SAFE_SHUTDOWN_FAN_DUTY = 50
 RESUME_JUMP_THRESHOLD_SEC = 15.0
+THERMAL_RGB_MIN_INTERVAL_SEC = 6.0
+THERMAL_RGB_MIN_COLOR_DELTA = 12
+EMERGENCY_REINFORCE_INTERVAL_SEC = 30.0
+STUCK_SENSOR_REINIT_COOLDOWN_SEC = 600.0
+UNSAFE_TEST_LIQUID_TEMP_C = 37.0
 
 
 class CoolingDaemon:
@@ -144,8 +150,14 @@ class CoolingDaemon:
         self._last_applied_fan_duty: Optional[int] = None
         self._last_channel_duties: dict[str, int] = {}
         self._curve_flashed = False
+        self._last_flashed_pump_spec: Optional[tuple] = None
+        self._last_flashed_kraken_fan_spec: Optional[tuple] = None
         self._rgb_applied = False
-        self._last_thermal_rgb_key: Optional[tuple[Optional[float], Optional[float], Optional[float]]] = None
+        self._last_thermal_rgb_colors: dict[str, str] = {}
+        self._last_thermal_rgb_write_mono: float = 0.0
+        self._last_emergency_write_mono: float = 0.0
+        self._last_stuck_reinit_mono: float = -STUCK_SENSOR_REINIT_COOLDOWN_SEC
+        self._last_liquid_temp: Optional[float] = None
         self._was_emergency = False
         self._was_turbo = False
         self._was_app_sync_proc: str = ""
@@ -205,30 +217,53 @@ class CoolingDaemon:
             ch = str(payload.get("channel", "")).lower()
             dur = max(2.0, min(15.0, float(payload.get("duration_sec", 5.0))))
             if ch in SMART_FAN_CHANNELS:
-                self._identify_channel = ch
-                self._identify_until = time.monotonic() + dur
-                self._last_channel_duties.clear()
-                self._last_applied_fan_duty = None
-                self.event_log.add("INFO", "fan", f"Fan tanıma başladı: {ch.upper()} ({int(dur)}sn @ %85).")
+                if self._was_emergency or self.turbo_timer.is_active():
+                    self.event_log.add(
+                        "WARNING", "fan", "Acil durum veya Turbo aktifken fan tanıma güvenlik nedeniyle engellendi."
+                    )
+                elif self._last_liquid_temp is not None and self._last_liquid_temp >= UNSAFE_TEST_LIQUID_TEMP_C:
+                    self.event_log.add(
+                        "WARNING",
+                        "fan",
+                        f"Sıvı sıcaklığı yüksek ({self._last_liquid_temp:.1f}°C) — fan tanıma ertelendi.",
+                    )
+                else:
+                    self._identify_channel = ch
+                    self._identify_until = time.monotonic() + dur
+                    self._last_channel_duties.clear()
+                    self._last_applied_fan_duty = None
+                    self.event_log.add("INFO", "fan", f"Fan tanıma başladı: {ch.upper()} ({int(dur)}sn @ %85).")
         elif action == "calibrate_fan":
             ch = str(payload.get("channel", "")).lower()
             settle = max(0.0, min(5.0, float(payload.get("settle_sec", 2.0))))
             if ch in SMART_FAN_CHANNELS:
-                self.notifier.watchdog(f"{ch.upper()} kalibre ediliyor...")
-                res = self.client.calibrate_fan_min_start(ch, settle_sec=settle)
-                self.notifier.watchdog(f"{ch.upper()} kalibrasyon tamamlandı")
-                if res.success:
-                    self.config.fan_channels[ch].min_duty = res.recommended_min_duty
-                    self.config = self.config.sanitized()
-                    try:
-                        save_config(self.config, self.config_path)
-                        self._last_config_mtime = self._get_config_mtime()
-                    except OSError:
-                        pass
-                    self._invalidate_hardware_cache()
-                    self.event_log.add("INFO", "calibration", res.message)
+                if self._was_emergency or self.turbo_timer.is_active():
+                    self.event_log.add(
+                        "WARNING",
+                        "calibration",
+                        "Acil durum veya Turbo aktifken fan kalibrasyonu güvenlik nedeniyle engellendi.",
+                    )
                 else:
-                    self.event_log.add("WARNING", "calibration", res.message)
+                    self.notifier.watchdog(f"{ch.upper()} kalibre ediliyor...")
+                    res = self.client.calibrate_fan_min_start(
+                        ch,
+                        settle_sec=settle,
+                        heartbeat_cb=self.notifier.watchdog,
+                        abort_temp_c=UNSAFE_TEST_LIQUID_TEMP_C,
+                    )
+                    self.notifier.watchdog(f"{ch.upper()} kalibrasyon tamamlandı")
+                    if res.success:
+                        self.config.fan_channels[ch].min_duty = res.recommended_min_duty
+                        self.config = self.config.sanitized()
+                        try:
+                            save_config(self.config, self.config_path)
+                            self._last_config_mtime = self._get_config_mtime()
+                        except OSError:
+                            pass
+                        self._invalidate_hardware_cache(curves=False, fans=True, rgb=False)
+                        self.event_log.add("INFO", "calibration", res.message)
+                    else:
+                        self.event_log.add("WARNING", "calibration", res.message)
 
     def reload_config_if_changed(self, force: bool = False) -> bool:
         """Hot-reload JSON config on SIGHUP or file mtime change."""
@@ -260,12 +295,25 @@ class CoolingDaemon:
         )
         return True
 
-    def _invalidate_hardware_cache(self) -> None:
-        self._curve_flashed = False
-        self._last_applied_fan_duty = None
-        self._last_channel_duties.clear()
-        self._rgb_applied = False
-        self._last_thermal_rgb_key = None
+    def _invalidate_hardware_cache(
+        self,
+        curves: bool = True,
+        fans: bool = True,
+        rgb: bool = True,
+        force_reflash_curves: bool = False,
+    ) -> None:
+        if curves:
+            self._curve_flashed = False
+            if force_reflash_curves:
+                self._last_flashed_pump_spec = None
+                self._last_flashed_kraken_fan_spec = None
+        if fans:
+            self._last_applied_fan_duty = None
+            self._last_channel_duties.clear()
+        if rgb:
+            self._rgb_applied = False
+            self._last_thermal_rgb_colors.clear()
+            self._last_thermal_rgb_write_mono = 0.0
 
     def detect_suspend_resume(self, now_wall: Optional[float] = None, now_mono: Optional[float] = None) -> bool:
         """Detect suspend/hibernate resume via wall-clock or monotonic sleep jump."""
@@ -295,7 +343,7 @@ class CoolingDaemon:
         else:
             LOGGER.warning("Uyanma sonrası cihaz başlatma uyarısı: %s", init_res.message)
 
-        self._invalidate_hardware_cache()
+        self._invalidate_hardware_cache(force_reflash_curves=True)
         self.temp_smoother.reset()
         self.health_monitor.reset_transient_state()
         self.apply_hardware_curves()
@@ -351,7 +399,7 @@ class CoolingDaemon:
         fan_curve: Optional[list] = None,
         force_curve_mode: bool = False,
     ) -> None:
-        """Flash Kraken pump curve (or safe fixed duty >=40%) to hardware."""
+        """Flash Kraken pump curve (or safe hybrid fixed curve >=40%) ONLY if changed to avoid USB/MCU churn."""
         p_curve = pump_curve if pump_curve is not None else self.config.pump_curve
         f_curve = fan_curve if fan_curve is not None else self.config.fan_curve
 
@@ -359,28 +407,32 @@ class CoolingDaemon:
             # Protective hybrid firmware curve: holds exact fixed duty up to 38°C,
             # yet Kraken's own microcontroller still forces 100% at 40°C even if OS freezes!
             d = self.config.pump_fixed_duty
-            protected_curve = [(20, d), (38, d), (40, MAX_DUTY)]
-            res = self.client.set_kraken_pump_curve(protected_curve)
-            if res.success:
-                self._curve_flashed = True
-                LOGGER.info(
-                    "Kraken korumalı sabit pompa hızı donanıma yazıldı: %%%d (40°C -> %%100 failsafe)",
-                    d,
-                )
-            else:
-                LOGGER.warning("Kraken pompa hızı yazılamadı: %s", res.message)
+            target_pump_curve = [(20, d), (38, d), (40, MAX_DUTY)]
+            log_desc = f"korumalı sabit pompa hızı: %{d} (40°C -> %100 failsafe)"
         else:
-            res = self.client.set_kraken_pump_curve(p_curve)
+            target_pump_curve = list(p_curve)
+            log_desc = f"pompa eğrisi: {target_pump_curve}"
+
+        pump_spec = tuple((int(t), int(d)) for t, d in target_pump_curve)
+        if pump_spec == self._last_flashed_pump_spec:
+            self._curve_flashed = True
+        else:
+            res = self.client.set_kraken_pump_curve(target_pump_curve)
             if res.success:
                 self._curve_flashed = True
-                LOGGER.info("Kraken pompa eğrisi donanıma yazıldı: %s", p_curve)
+                self._last_flashed_pump_spec = pump_spec
+                LOGGER.info("Kraken %s donanıma yazıldı.", log_desc)
             else:
                 LOGGER.warning("Kraken pompa eğrisi yazılamadı: %s", res.message)
 
         if has_kraken_direct_fan:
-            fan_res = self.client.set_kraken_direct_fan_curve(f_curve)
-            if not fan_res.success:
-                LOGGER.warning("Kraken dahili fan eğrisi yazılamadı: %s", fan_res.message)
+            fan_spec = tuple((int(t), int(d)) for t, d in f_curve)
+            if fan_spec != self._last_flashed_kraken_fan_spec:
+                fan_res = self.client.set_kraken_direct_fan_curve(f_curve)
+                if fan_res.success:
+                    self._last_flashed_kraken_fan_spec = fan_spec
+                else:
+                    LOGGER.warning("Kraken dahili fan eğrisi yazılamadı: %s", fan_res.message)
 
     def _sync_rgb(
         self,
@@ -390,7 +442,7 @@ class CoolingDaemon:
         gpu_temp: Optional[float],
         emergency: bool,
     ) -> None:
-        """Apply RGB lighting on startup/reload/resume, emergency red alert, or thermal shifts (liquid/CPU/GPU)."""
+        """Apply RGB lighting on startup/reload/resume, emergency red alert, or rate-limited thermal shifts."""
         if emergency:
             if not self._was_emergency and rgb_cfg.emergency_red_alert:
                 self.client.apply_rgb_lighting(
@@ -401,58 +453,83 @@ class CoolingDaemon:
                     emergency=True,
                 )
                 self._rgb_applied = False
-                self._last_thermal_rgb_key = None
+                self._last_thermal_rgb_colors.clear()
             return
 
         liq_b = round(liquid_temp * 2.0) / 2.0 if liquid_temp is not None else None
-        cpu_b = round(cpu_temp / 2.0) * 2.0 if cpu_temp is not None else None
-        gpu_b = round(gpu_temp / 2.0) * 2.0 if gpu_temp is not None else None
-        cur_key = (liq_b, cpu_b, gpu_b)
+        # Coarser 4°C quantization for CPU/GPU prevents rapid game-load RGB USB flooding & LED flicker
+        cpu_b = round(cpu_temp / 4.0) * 4.0 if cpu_temp is not None else None
+        gpu_b = round(gpu_temp / 4.0) * 4.0 if gpu_temp is not None else None
+
+        clean = rgb_cfg.sanitized()
+        kw = dict(liquid_temp_c=liq_b, cpu_temp_c=cpu_b, gpu_temp_c=gpu_b)
+
+        def _target_hex(mode: str, bright: int) -> str:
+            if mode == "cpu-temp":
+                return temp_to_hex_color(cpu_b, "cpu", bright)
+            if mode == "gpu-temp":
+                return temp_to_hex_color(gpu_b, "gpu", bright)
+            return temp_to_hex_color(liq_b, "liquid", bright)
 
         if not self._rgb_applied:
-            self.client.apply_rgb_lighting(
-                rgb_cfg,
-                liquid_temp_c=liq_b,
-                cpu_temp_c=cpu_b,
-                gpu_temp_c=gpu_b,
-                emergency=False,
-            )
+            self.client.apply_rgb_lighting(clean, emergency=False, **kw)
             self._rgb_applied = True
-            self._last_thermal_rgb_key = cur_key
+            self._last_thermal_rgb_write_mono = time.monotonic()
+            for name, ch_cfg in (
+                ("k_ring", clean.kraken_ring),
+                ("k_logo", clean.kraken_logo),
+                ("s_led1", clean.smart_led1),
+                ("s_led2", clean.smart_led2),
+            ):
+                if ch_cfg.mode in DYNAMIC_THERMAL_MODES:
+                    self._last_thermal_rgb_colors[name] = _target_hex(ch_cfg.mode, ch_cfg.brightness)
             return
 
-        if rgb_cfg.has_dynamic_thermal_channel() and cur_key != self._last_thermal_rgb_key:
-            prev = self._last_thermal_rgb_key or (None, None, None)
-            self._last_thermal_rgb_key = cur_key
-            clean = rgb_cfg.sanitized()
+        if not clean.has_dynamic_thermal_channel():
+            return
 
-            def _changed(mode: str, bright: int) -> bool:
-                if mode == "liquid-temp":
-                    return temp_to_hex_color(prev[0], "liquid", bright) != temp_to_hex_color(liq_b, "liquid", bright)
-                if mode == "cpu-temp":
-                    return temp_to_hex_color(prev[1], "cpu", bright) != temp_to_hex_color(cpu_b, "cpu", bright)
-                if mode == "gpu-temp":
-                    return temp_to_hex_color(prev[2], "gpu", bright) != temp_to_hex_color(gpu_b, "gpu", bright)
+        now_m = time.monotonic()
+        if (now_m - self._last_thermal_rgb_write_mono) < THERMAL_RGB_MIN_INTERVAL_SEC:
+            return
+
+        def _needs_update(slot: str, ch_cfg: object) -> bool:
+            mode = getattr(ch_cfg, "mode", "")
+            if mode not in DYNAMIC_THERMAL_MODES:
                 return False
+            new_hex = _target_hex(mode, getattr(ch_cfg, "brightness", 100))
+            old_hex = self._last_thermal_rgb_colors.get(slot)
+            if old_hex is None or rgb_color_distance(old_hex, new_hex) >= THERMAL_RGB_MIN_COLOR_DELTA:
+                self._last_thermal_rgb_colors[slot] = new_hex
+                return True
+            return False
 
-            kw = dict(liquid_temp_c=liq_b, cpu_temp_c=cpu_b, gpu_temp_c=gpu_b)
-            if clean.kraken_sync and clean.kraken_ring.mode in DYNAMIC_THERMAL_MODES:
-                if _changed(clean.kraken_ring.mode, clean.kraken_ring.brightness):
-                    self.client.set_kraken_color("sync", clean.kraken_ring, **kw)
-            else:
-                if clean.kraken_ring.mode in DYNAMIC_THERMAL_MODES and _changed(clean.kraken_ring.mode, clean.kraken_ring.brightness):
-                    self.client.set_kraken_color("ring", clean.kraken_ring, **kw)
-                if clean.kraken_logo.mode in DYNAMIC_THERMAL_MODES and _changed(clean.kraken_logo.mode, clean.kraken_logo.brightness):
-                    self.client.set_kraken_color("logo", clean.kraken_logo, **kw)
+        wrote_any = False
+        if clean.kraken_sync and clean.kraken_ring.mode in DYNAMIC_THERMAL_MODES:
+            if _needs_update("k_ring", clean.kraken_ring):
+                self.client.set_kraken_color("sync", clean.kraken_ring, **kw)
+                wrote_any = True
+        else:
+            if _needs_update("k_ring", clean.kraken_ring):
+                self.client.set_kraken_color("ring", clean.kraken_ring, **kw)
+                wrote_any = True
+            if _needs_update("k_logo", clean.kraken_logo):
+                self.client.set_kraken_color("logo", clean.kraken_logo, **kw)
+                wrote_any = True
 
-            if clean.smart_sync and clean.smart_led1.mode in DYNAMIC_THERMAL_MODES:
-                if _changed(clean.smart_led1.mode, clean.smart_led1.brightness):
-                    self.client.set_smart_device_color("sync", clean.smart_led1, **kw)
-            else:
-                if clean.smart_led1.mode in DYNAMIC_THERMAL_MODES and _changed(clean.smart_led1.mode, clean.smart_led1.brightness):
-                    self.client.set_smart_device_color("led1", clean.smart_led1, **kw)
-                if clean.smart_led2.mode in DYNAMIC_THERMAL_MODES and _changed(clean.smart_led2.mode, clean.smart_led2.brightness):
-                    self.client.set_smart_device_color("led2", clean.smart_led2, **kw)
+        if clean.smart_sync and clean.smart_led1.mode in DYNAMIC_THERMAL_MODES:
+            if _needs_update("s_led1", clean.smart_led1):
+                self.client.set_smart_device_color("sync", clean.smart_led1, **kw)
+                wrote_any = True
+        else:
+            if _needs_update("s_led1", clean.smart_led1):
+                self.client.set_smart_device_color("led1", clean.smart_led1, **kw)
+                wrote_any = True
+            if _needs_update("s_led2", clean.smart_led2):
+                self.client.set_smart_device_color("led2", clean.smart_led2, **kw)
+                wrote_any = True
+
+        if wrote_any:
+            self._last_thermal_rgb_write_mono = now_m
 
     def _publish_state(
         self,
@@ -678,6 +755,7 @@ class CoolingDaemon:
             self.temp_smoother.reset()
 
         liquid_temp = snapshot.kraken.liquid_temp_c if snapshot.kraken else None
+        self._last_liquid_temp = liquid_temp
         smoothed_liquid = self.temp_smoother.update(liquid_temp)
         pump_rpm = snapshot.kraken.pump_rpm if snapshot.kraken else None
         has_kraken_fan = bool(snapshot.kraken and snapshot.kraken.has_direct_fan)
@@ -691,10 +769,13 @@ class CoolingDaemon:
             kernel_warnings=self.kernel_driver_warnings,
         )
 
-        # Auto self-heal if liquid sensor appears completely stuck
+        # Auto self-heal if liquid sensor appears genuinely stuck (rate-limited to once per 10 min)
         if health.stuck_sensor:
-            self.event_log.add("WARNING", "sensor", "Donmuş sıvı sensörü şüphesi — USB yeniden başlatılıyor.")
-            self.handle_resume()
+            now_mono = time.monotonic()
+            if (now_mono - self._last_stuck_reinit_mono) >= STUCK_SENSOR_REINIT_COOLDOWN_SEC:
+                self._last_stuck_reinit_mono = now_mono
+                self.event_log.add("WARNING", "sensor", "Donmuş sıvı sensörü şüphesi — USB yeniden başlatılıyor.")
+                self.handle_resume()
 
         # Fan stall or pump degradation critical alerts
         if health.fan_stall_channels:
@@ -748,13 +829,21 @@ class CoolingDaemon:
             emergency_reason = "Acil soğutma aktif (histerezis koruması)"
 
         if emergency:
+            self._identify_channel = None
+            now_em = time.monotonic()
+            need_write = (not self._was_emergency) or (
+                (now_em - self._last_emergency_write_mono) >= EMERGENCY_REINFORCE_INTERVAL_SEC
+            )
             if not self._was_emergency or pump_stalled:
                 LOGGER.critical(
                     "ACİL DURUM (%s)! Tüm fanlar ve pompa %%100 yapılıyor.",
                     emergency_reason,
                 )
-                self.event_log.add("CRITICAL", "failsafe", f"ACİL %100: {emergency_reason}")
-            self.client.apply_emergency_full_speed(has_kraken_direct_fan=has_kraken_fan)
+                if not self._was_emergency:
+                    self.event_log.add("CRITICAL", "failsafe", f"ACİL %100: {emergency_reason}")
+            if need_write:
+                self.client.apply_emergency_full_speed(has_kraken_direct_fan=has_kraken_fan)
+                self._last_emergency_write_mono = now_em
             self._sync_rgb(
                 eff_rgb,
                 liquid_temp=liquid_temp,
@@ -766,6 +855,7 @@ class CoolingDaemon:
             self._last_applied_fan_duty = MAX_DUTY
             self._last_channel_duties = {ch: MAX_DUTY for ch in SMART_FAN_CHANNELS}
             self._curve_flashed = False
+            self._last_flashed_pump_spec = None
 
             notif_key = "pump_stall" if pump_stalled else "overheat"
             notif_title = (
@@ -804,7 +894,7 @@ class CoolingDaemon:
             )
             self.event_log.add("INFO", "failsafe", "Acil durum sona erdi — normal eğriye dönüldü.")
             self._was_emergency = False
-            self._invalidate_hardware_cache()
+            self._invalidate_hardware_cache(force_reflash_curves=True)
 
         # Pre-warning notification when approaching emergency (respects Smart DND)
         if liquid_temp is not None and liquid_temp >= auto.prewarn_temp_c:
@@ -823,6 +913,7 @@ class CoolingDaemon:
                 self._last_applied_fan_duty = MAX_DUTY
                 self._last_channel_duties = {ch: MAX_DUTY for ch in SMART_FAN_CHANNELS}
                 self._curve_flashed = False
+                self._last_flashed_pump_spec = None
             self._sync_rgb(
                 eff_rgb,
                 liquid_temp=smoothed_liquid if smoothed_liquid is not None else liquid_temp,
@@ -849,7 +940,7 @@ class CoolingDaemon:
 
         if self._was_turbo:
             self._was_turbo = False
-            self._invalidate_hardware_cache()
+            self._invalidate_hardware_cache(force_reflash_curves=True)
             self.event_log.add("INFO", "turbo", "Turbo %100 süresi doldu — normal eğriye dönüldü.")
 
         if snapshot.kraken is not None and not self._curve_flashed:
@@ -869,11 +960,13 @@ class CoolingDaemon:
         )
 
         if snapshot.smart_device is not None:
-            # Safe 5-second Fan Identification pulse (only outside emergency & turbo)
+            # Safe 5-second Fan Identification pulse (aborts if liquid rises >= 37°C; never stalls calibrated fans)
             if self._identify_channel is not None:
-                if time.monotonic() < self._identify_until:
+                hot_abort = liquid_temp is not None and liquid_temp >= UNSAFE_TEST_LIQUID_TEMP_C
+                if time.monotonic() < self._identify_until and not hot_abort:
                     for ch in SMART_FAN_CHANNELS:
-                        duty_id = 85 if ch == self._identify_channel else 40
+                        ch_floor = max(40, self.config.fan_channels[ch].min_duty, health.gpu_fan_floor_pct)
+                        duty_id = 85 if ch == self._identify_channel else ch_floor
                         if self._last_channel_duties.get(ch) != duty_id:
                             res = self.client.set_smart_device_fan_duty(duty_id, channel=ch)
                             if res.success:
@@ -895,6 +988,7 @@ class CoolingDaemon:
                                 fan_duty,
                                 gpu_temp_c=sys_temps.gpu_temp_c,
                                 cpu_temp_c=sys_temps.cpu_temp_c,
+                                liquid_temp_c=liquid_temp,
                             ),
                             health.gpu_fan_floor_pct,
                         )
@@ -915,16 +1009,18 @@ class CoolingDaemon:
                     if applied_vals:
                         self._last_applied_fan_duty = max(applied_vals)
                 else:
-                    if should_apply_fan_duty(self._last_applied_fan_duty, fan_duty, emergency=False):
+                    # Honor highest calibrated channel min_duty in sync mode so no fan can stall!
+                    safe_sync_duty = max(fan_duty, self.config.sync_fan_min_duty())
+                    if should_apply_fan_duty(self._last_applied_fan_duty, safe_sync_duty, emergency=False):
                         res = self.client.set_smart_device_fan_duty(
-                            fan_duty, channel=self.config.smart_device_channel
+                            safe_sync_duty, channel=self.config.smart_device_channel
                         )
                         if res.success:
-                            self._last_applied_fan_duty = fan_duty
+                            self._last_applied_fan_duty = safe_sync_duty
                             LOGGER.info(
                                 "Sıvı: %s°C -> Smart Device V2 fan: %%%d (hedef pompa: %%%d)",
                                 f"{liquid_temp:.1f}" if liquid_temp is not None else "N/A",
-                                fan_duty,
+                                safe_sync_duty,
                                 pump_duty,
                             )
                         else:
@@ -952,7 +1048,11 @@ class CoolingDaemon:
         self.notifier.stopping("Güvenli donanım hızları uygulanarak kapatılıyor...")
         LOGGER.info("Servis durduruluyor; güvenli donanım hızları korunuyor (asla %%0 değil)...")
         self.client.set_kraken_pump_curve(self.config.pump_curve)
-        safe_fan = max(SAFE_SHUTDOWN_FAN_DUTY, self._last_applied_fan_duty or SAFE_SHUTDOWN_FAN_DUTY)
+        safe_fan = max(
+            SAFE_SHUTDOWN_FAN_DUTY,
+            self.config.sync_fan_min_duty(),
+            self._last_applied_fan_duty or SAFE_SHUTDOWN_FAN_DUTY,
+        )
         self.client.set_smart_device_fan_duty(safe_fan, channel="sync")
 
     def run_forever(self) -> None:
@@ -970,7 +1070,6 @@ class CoolingDaemon:
                 LOGGER.warning("Cihaz başlatma uyarısı: %s", init_res.message)
 
         self.apply_hardware_curves()
-        self.client.set_smart_device_fan_duty(SAFE_SHUTDOWN_FAN_DUTY, channel="sync")
         self.notifier.ready(f"Aktif (profil={self.config.active_profile})")
 
         LOGGER.info(

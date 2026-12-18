@@ -82,7 +82,7 @@ class FanChannelConfig:
             mode=mode,
             temp_source=src,
             fixed_duty=max(safe_min, clamp_fan_duty(self.fixed_duty)),
-            offset_pct=max(-25, min(35, int(round(self.offset_pct)))),
+            offset_pct=max(-15, min(30, int(round(self.offset_pct)))),
             min_duty=safe_min,
         )
 
@@ -91,11 +91,23 @@ class FanChannelConfig:
         curve_duty: int,
         gpu_temp_c: float | None = None,
         cpu_temp_c: float | None = None,
+        liquid_temp_c: float | None = None,
     ) -> int:
-        """Compute safe duty for this channel (strictly >= max(MIN_FAN_DUTY, min_duty), never 0%)."""
+        """Compute safe duty for this channel (strictly >= max(MIN_FAN_DUTY, min_duty), never 0%).
+
+        Thermal safety floor: when liquid temperature rises >= 37°C (or curve_duty >= 80%),
+        even fixed-mode or GPU/CPU-tracked channels automatically track upward so radiator/case
+        fans cannot starve the loop and cause 35% <-> 100% emergency sawtooth cycling.
+        """
         floor = max(MIN_FAN_DUTY, min(60, int(self.min_duty)))
+        thermal_floor = floor
+        if liquid_temp_c is not None and liquid_temp_c >= 38.0:
+            thermal_floor = max(thermal_floor, clamp_fan_duty(curve_duty))
+        elif (liquid_temp_c is not None and liquid_temp_c >= 37.0) or curve_duty >= 80:
+            thermal_floor = max(thermal_floor, clamp_fan_duty(curve_duty - 10))
+
         if self.mode == "fixed":
-            return max(floor, clamp_fan_duty(self.fixed_duty))
+            return max(thermal_floor, clamp_fan_duty(self.fixed_duty))
 
         base = curve_duty
         if self.temp_source == "gpu" and gpu_temp_c is not None:
@@ -103,7 +115,9 @@ class FanChannelConfig:
         elif self.temp_source == "cpu" and cpu_temp_c is not None:
             base = _interpolate_aux_temp(cpu_temp_c)
 
-        return max(floor, clamp_fan_duty(base + self.offset_pct))
+        # Dampen negative offsets at elevated liquid temperatures so cooling is never starved
+        eff_offset = max(0, self.offset_pct) if (liquid_temp_c is not None and liquid_temp_c >= 37.0) else self.offset_pct
+        return max(thermal_floor, clamp_fan_duty(base + eff_offset))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -309,8 +323,9 @@ class ControlConfig:
         """Return a copy with all safety invariants enforced."""
         profile = self.active_profile if self.active_profile in PROFILE_LABELS else "balanced"
         pump_mode = self.pump_mode if self.pump_mode in ("curve", "fixed") else "curve"
-        poll = max(1.0, min(30.0, float(self.poll_interval_sec)))
-        emergency = max(36.0, min(42.0, float(self.emergency_temp_c)))
+        poll = max(1.5, min(30.0, float(self.poll_interval_sec)))
+        # Never allow relaxing the hard 40°C emergency thermal ceiling!
+        emergency = max(36.0, min(EMERGENCY_LIQUID_TEMP_C, float(self.emergency_temp_c)))
 
         clean_channels: Dict[str, FanChannelConfig] = {}
         for ch in SMART_FAN_CHANNELS:
@@ -330,6 +345,8 @@ class ControlConfig:
             if isinstance(self.automation, AutomationConfig)
             else AutomationConfig.from_dict(self.automation)
         )
+        # Ensure pre-warning threshold is always meaningfully below emergency threshold
+        clean_auto.prewarn_temp_c = min(clean_auto.prewarn_temp_c, round(emergency - 1.5, 1))
 
         clean_custom: Dict[str, Dict[str, Any]] = {}
         if isinstance(self.custom_profiles, dict):
@@ -369,6 +386,14 @@ class ControlConfig:
             smart_device_match=self.smart_device_match or "Smart Device V2",
             smart_device_channel=self.smart_device_channel or "sync",
         )
+
+    def sync_fan_min_duty(self) -> int:
+        """Highest calibrated min_duty across all channels so sync mode never stalls any fan."""
+        floors = [MIN_FAN_DUTY]
+        for ch_cfg in (self.fan_channels or {}).values():
+            if isinstance(ch_cfg, FanChannelConfig):
+                floors.append(max(MIN_FAN_DUTY, min(60, int(ch_cfg.min_duty))))
+        return max(floors)
 
     def apply_profile(self, profile_key: str) -> None:
         """Load one of the built-in cooling profiles into this config."""
