@@ -93,6 +93,17 @@ class CommandResult:
     command: List[str] = field(default_factory=list)
 
 
+@dataclass
+class FanCalibrationResult:
+    """Result of safe PWM Min-Start calibration on a Smart Device V2 channel."""
+
+    channel: str
+    success: bool
+    recommended_min_duty: int = MIN_FAN_DUTY
+    measured_rpm: Optional[int] = None
+    message: str = ""
+
+
 def _to_float(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
@@ -399,6 +410,65 @@ class LiquidctlClient:
             False,
             f"Smart Device V2 fan hızı ayarlanamadı: {(err or out).strip()}",
             [self.binary, *args],
+        )
+
+    def calibrate_fan_min_start(
+        self,
+        channel: str,
+        settle_sec: float = 2.0,
+        min_stable_rpm: int = 300,
+    ) -> FanCalibrationResult:
+        """Safely probe minimum stable spin duty (30%..50%, never 0%) on a Smart Device V2 channel."""
+        chan = channel.lower()
+        idx_map = {"fan1": 0, "fan2": 1, "fan3": 2}
+        if chan not in idx_map:
+            return FanCalibrationResult(chan, False, MIN_FAN_DUTY, None, f"Geçersiz kanal: {channel}")
+        fan_idx = idx_map[chan]
+
+        def _read_channel_rpm() -> Optional[int]:
+            snap = self.get_status()
+            if snap.smart_device and fan_idx < len(snap.smart_device.fans):
+                return snap.smart_device.fans[fan_idx].rpm
+            return None
+
+        # Step 1: Verify the channel has an active spinning fan at safe 55%
+        spin_res = self.set_smart_device_fan_duty(55, channel=chan)
+        if not spin_res.success:
+            return FanCalibrationResult(chan, False, MIN_FAN_DUTY, None, spin_res.message)
+        if settle_sec > 0:
+            time.sleep(settle_sec)
+
+        baseline_rpm = _read_channel_rpm()
+        if baseline_rpm is None or baseline_rpm < 150:
+            return FanCalibrationResult(
+                chan,
+                False,
+                MIN_FAN_DUTY,
+                baseline_rpm,
+                f"{chan.upper()} kanalında dönen fan algılanmadı (55% hızda RPM={baseline_rpm}).",
+            )
+
+        # Step 2: Test safe low duties (30%, 35%, 40%, 45%, 50%) to find rattle/stall-free floor
+        chosen_duty = 50
+        chosen_rpm = baseline_rpm
+        for test_duty in (30, 35, 40, 45, 50):
+            self.set_smart_device_fan_duty(test_duty, channel=chan)
+            if settle_sec > 0:
+                time.sleep(settle_sec)
+            rpm = _read_channel_rpm()
+            if rpm is not None and rpm >= min_stable_rpm:
+                chosen_duty = test_duty
+                chosen_rpm = rpm
+                break
+
+        # Step 3: Always leave fan spinning safely at >= 50% after calibration
+        self.set_smart_device_fan_duty(max(50, chosen_duty), channel=chan)
+        return FanCalibrationResult(
+            channel=chan,
+            success=True,
+            recommended_min_duty=chosen_duty,
+            measured_rpm=chosen_rpm,
+            message=f"{chan.upper()} kalibre edildi: Güvenli minimum kalkış %{chosen_duty} ({chosen_rpm} RPM).",
         )
 
     def apply_emergency_full_speed(self, has_kraken_direct_fan: bool = False) -> List[CommandResult]:

@@ -27,10 +27,22 @@ NZXT'nin resmi CAM yazılımı Linux'ta çalışmaz ve arka planda yüksek belle
 | Alan | Özellikler |
 | :--- | :--- |
 | **Canlı İzleme** | `liquidctl --json status` ile **sıvı sıcaklığı (°C)**, **pompa RPM/%**, **Smart Device V2 fan kanalları** ve **dahili kasa sesi (dB)**; ayrıca **CPU** (`psutil`/`hwmon`), **GPU** (NVIDIA `nvidia-smi` + AMD `amdgpu` hwmon), **RAM**, **Disk**, **Ağ** ve **Sistem Özellikleri**. |
-| **Fan & Pompa Kontrolü** | Tek tık **Sessiz / Dengeli / Performans** profilleri (`Ctrl+1/2/3`), **fareyle sürükle-bırak Bezier eğri editörü**, **Turbo %100 (5 dk)** (`Ctrl+T`), bağımsız **`Fan 1/2/3`** kontrolü (özel isim, **Sıvı/GPU/CPU** sensör kaynağı, ofset/sabit hız) ve fiziksel fan bulmak için **Tanı (5sn)** testi. |
+| **Fan & Pompa Kontrolü** | Tek tık **Sessiz / Dengeli / Performans** profilleri (`Ctrl+1/2/3`), **fareyle sürükle-bırak Bezier eğri editörü**, **Turbo %100 (5 dk)** (`Ctrl+T`), bağımsız **`Fan 1/2/3`** kontrolü (özel isim, **Sıvı/GPU/CPU** sensör kaynağı, ofset/sabit hız, güvenli **PWM Min-Start Kalibrasyonu** ve **Tanı 5sn** testi). |
 | **RGB & Işık Stüdyosu** | Kraken X (`Halka`, `Logo`, `Senkronize`) ve Smart Device V2 (`LED 1`, `LED 2`, `Senkronize`) için **29 efekt**, **Tekil LED Boyama Editörü** (Kraken 8 LED / Smart Device V2 **40 LED'e kadar** + Gradyan & Gökkuşağı), 6 hazır tema, **canlı Sıvı/CPU/GPU sıcaklığına duyarlı RGB** ve acil durumda tüm kasayı kırmızı yakma. |
 | **Otomasyon & Oyun** | **App Sync** (uygulama/oyun bazlı ayrı soğutma + RGB profili), **Otomatik Oyun Modu** (Steam/Proton/Lutris/`gamescope`), **Gece Modu** zamanlayıcısı, **Akıllı Oyun DND + Sesli Acil Alarm**, **Mini Mod** (`Ctrl+M`) yüzen pencere, canlı **Sistem Tepsisi** simgesi ve sıfır USB yüküyle **Waybar** entegrasyonu. |
 | **Tanılama & Kayıt** | Canlı çoklu zaman serisi grafiği, `%0–%100` **Sağlık Skoru**, `dT/dt` ısınma hızı, CPU–Sıvı `ΔT` macun/montaj analizi, oturum Min/Ort/Maks istatistikleri, CSV kayıt, Olay Günlüğü, `.bak` otomatik kurtarma ve JSON dışa/içe aktarma. |
+
+---
+
+## Donanım & `liquidctl` Uyumluluk Matrisi
+
+> Desteklenen `liquidctl` sürüm aralığı: **`v1.12.0 – v1.x`** (`nzxt-control --check` kurulu sürümü ve `--json status` uyumluluğunu otomatik kontrol eder).
+
+| Donanım Modeli | USB ID (udev) | Desteklenen Özellikler | Durum |
+| :--- | :--- | :--- | :--- |
+| **NZXT Kraken X3** (`X53 / X63 / X73` & RGB) | `1e71:2007`, `1e71:2014` | Sıvı °C, Pompa RPM/%, Donanım pompa eğrisi (`40°C → %100`), Halka (8 LED) + Logo RGB | Destekleniyor |
+| **NZXT Kraken X2** (`X42 / X52 / X62 / X72`) | `1e71:170e` | Sıvı °C, Pompa RPM/%, Dahili fan eğrisi, Halka (8 LED) + Logo RGB | Destekleniyor |
+| **NZXT Smart Device V2** (H510i / H710i / H210i vb.) | `1e71:2006`, `1e71:200d`, `1e71:200f` | Bağımsız `Fan 1/2/3` PWM/DC + Kalibrasyon + Tanıma, `LED 1/2` (40 LED'e kadar), Dahili ses sensörü (`dB`) | Doğrulandı (`200f`) |
 
 ---
 
@@ -101,14 +113,31 @@ PYTHONPATH=src python3 -m nzxt_control --mock
 # Waybar / Polybar JSON çıkışı (sıfır USB yükü — state.json okur)
 nzxt-control --status-json
 
-# Terminalden / Hyprland kısayolundan anında kontrol
+# KDE Plasma Command Output tek satır çıkışı (sıfır USB yükü)
+nzxt-control --status-line
+
+# Fan kanalı için güvenli minimum kalkış (PWM Min-Start) kalibrasyonu
+nzxt-control --calibrate-fan fan1
+
+# Terminalden / kısayoldan anında kontrol
 nzxt-control --set-profile performance
 nzxt-control --set-rgb-preset cyberpunk
 nzxt-control --turbo 300
 nzxt-control --support-bundle
 ```
 
-### Waybar Entegrasyonu
+### KDE Plasma Panel & Sistem Tepsisi Entegrasyonu
+
+1. **Canlı Sıvı Sıcaklığı Tepsi Simgesi (Önerilen):**
+   - **Otomasyon** sekmesinden **XDG Autostart** kutucuğunu açın (`nzxt-control --minimized`).
+   - KDE Sistem Tepsisi ayarlarında (**Sistem Tepsisi Yapılandır → Öğeler**) `NZXT Control` girdisini **"Her zaman göster"** yapın — anlık sıvı sıcaklığı ve renkli sağlık halkası panelde sürekli görünür, sağ tıkla profil/RGB/Turbo değiştirilebilir.
+2. **KDE Panel Metin Widget'ı (İsteğe Bağlı):**
+   - KDE Store'dan **Command Output** widget'ını panele ekleyip komut olarak şunu verin (`2 sn` aralıkla, sıfır USB yükü):
+     ```bash
+     nzxt-control --status-line
+     ```
+
+### Waybar Entegrasyonu (Hyprland / Sway)
 
 Hazır şablon [extras/waybar-module.jsonc](extras/waybar-module.jsonc) dosyasındadır:
 

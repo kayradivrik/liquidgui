@@ -197,6 +197,21 @@ class ApplySettingsWorker(QThread):
         self.finished_apply.emit(ok, msg)
 
 
+class CalibrateFanWorker(QThread):
+    """Runs safe PWM Min-Start calibration asynchronously without blocking the UI."""
+
+    finished_calibration = pyqtSignal(object)  # FanCalibrationResult
+
+    def __init__(self, client: LiquidctlClient, channel: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._channel = channel
+
+    def run(self) -> None:
+        res = self._client.calibrate_fan_min_start(self._channel, settle_sec=2.0)
+        self.finished_calibration.emit(res)
+
+
 class MainWindow(QMainWindow):
     """Clean single-screen monitoring and curve control UI."""
 
@@ -241,6 +256,7 @@ class MainWindow(QMainWindow):
         self._was_emergency: bool = False
         self._telemetry_worker: Optional[TelemetryWorker] = None
         self._apply_worker: Optional[ApplySettingsWorker] = None
+        self._calibrate_worker: Optional[CalibrateFanWorker] = None
         self._suppress_spin_signals: bool = False
         self._force_quit: bool = False
         self._tray_hint_shown: bool = False
@@ -636,6 +652,7 @@ class MainWindow(QMainWindow):
         self.fan_studio = FanStudioWidget()
         self.fan_studio.apply_requested.connect(self._on_fan_studio_apply)
         self.fan_studio.identify_requested.connect(self._on_identify_fan)
+        self.fan_studio.calibrate_requested.connect(self._on_calibrate_fan)
 
         # --- Tab 3: Detailed RGB & Lighting Studio ---
         self.rgb_studio = RgbStudioWidget()
@@ -776,6 +793,30 @@ class MainWindow(QMainWindow):
             self._last_applied_fan_duty = None
             self.footer_status.setText(f"Fan tanıma: {channel.upper()} 5 saniye %85 hızında dönüyor.")
             QTimer.singleShot(5000, self._poll_telemetry)
+
+    def _on_calibrate_fan(self, channel: str) -> None:
+        if channel not in SMART_FAN_CHANNELS:
+            return
+        if self._calibrate_worker is not None and self._calibrate_worker.isRunning():
+            return
+        self.footer_status.setText(
+            f"{channel.upper()} PWM Min-Start kalibrasyonu yapılıyor (%30–%50 güvenli aralık)..."
+        )
+        self._calibrate_worker = CalibrateFanWorker(self.client, channel, parent=self)
+        self._calibrate_worker.finished_calibration.connect(self._on_calibrate_finished)
+        self._calibrate_worker.start()
+
+    def _on_calibrate_finished(self, result: object) -> None:
+        msg = getattr(result, "message", "Kalibrasyon tamamlandı.")
+        ok = bool(getattr(result, "success", False))
+        ch = str(getattr(result, "channel", ""))
+        rec = int(getattr(result, "recommended_min_duty", MIN_FAN_DUTY))
+        if ok and ch in self.config.fan_channels:
+            self.config.fan_channels[ch].min_duty = rec
+            self.config = self.config.sanitized()
+            self._load_config_into_ui()
+            self._save_and_apply_config(apply_rgb=False)
+        self.footer_status.setText(msg)
 
     def _on_rgb_studio_apply(self) -> None:
         self.config.rgb = self.rgb_studio.to_rgb_config()

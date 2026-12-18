@@ -43,7 +43,11 @@ from .config import (
     load_config,
     resolve_config_path,
 )
-from .diagnostics import get_kernel_driver_warnings, inspect_kernel_drivers
+from .diagnostics import (
+    check_liquidctl_version,
+    get_kernel_driver_warnings,
+    inspect_kernel_drivers,
+)
 from .health import EventLog, HealthAssessment, HealthMonitor
 from .liquidctl_client import HardwareSnapshot, LiquidctlClient, MockLiquidctlClient
 from .notifications import NotificationManager
@@ -972,8 +976,15 @@ class CoolingDaemon:
 
 
 def run_diagnostics(client: LiquidctlClient) -> int:
-    """Print Arch Linux kernel driver, liquidctl, and sensor health diagnostics."""
+    """Print Arch Linux liquidctl version, kernel driver, hardware, and sensor health diagnostics."""
     print("=== NZXT Control Sistem Tanılama ===")
+
+    ver_status = check_liquidctl_version(
+        binary=None if isinstance(client, MockLiquidctlClient) else client.binary
+    )
+    ver_tag = "[OK]" if ver_status.compatible else "[UYARI]"
+    print(f"\n{ver_tag} liquidctl sürüm kontrolü: {ver_status.message}")
+
     drivers = inspect_kernel_drivers()
     if drivers:
         print("\n[UYARI] Çakışabilecek çekirdek sürücüleri tespit edildi:")

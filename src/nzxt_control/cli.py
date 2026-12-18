@@ -11,8 +11,15 @@ from pathlib import Path
 from typing import Optional
 
 from . import __version__
-from .config import BUILTIN_PROFILES, PROFILE_LABELS, load_config, resolve_config_path, save_config
-from .diagnostics import inspect_kernel_drivers
+from .config import (
+    BUILTIN_PROFILES,
+    PROFILE_LABELS,
+    SMART_FAN_CHANNELS,
+    load_config,
+    resolve_config_path,
+    save_config,
+)
+from .diagnostics import check_liquidctl_version, inspect_kernel_drivers
 from .liquidctl_client import LiquidctlClient, MockLiquidctlClient
 from .rgb import RGB_PRESETS
 from .sensors import read_system_temps
@@ -83,6 +90,22 @@ def build_waybar_payload(state: Optional[DaemonState]) -> dict[str, object]:
     }
 
 
+def build_status_line(state: Optional[DaemonState]) -> str:
+    """Compact single-line plain text output ideal for KDE Plasma Command Output widget."""
+    if state is None:
+        return "NZXT: Servis Pasif"
+    k = state.snapshot.kraken
+    liq = f"{k.liquid_temp_c:.1f}°C" if k and k.liquid_temp_c is not None else "--°C"
+    rpm = f"{k.pump_rpm} RPM" if k and k.pump_rpm is not None else "-- RPM"
+    if state.pump_stall_detected:
+        return f"ACİL POMPA 0 RPM | Sıvı {liq}"
+    if state.emergency_active:
+        return f"ACİL %100 | Sıvı {liq} | {rpm}"
+    if state.turbo_remaining_sec > 0:
+        return f"TURBO | Sıvı {liq} | {rpm}"
+    return f"Sıvı {liq} | {rpm}"
+
+
 def generate_support_bundle(
     config_path: Optional[Path] = None,
     state_path: Optional[Path] = None,
@@ -93,12 +116,14 @@ def generate_support_bundle(
     cfg = load_config(cfg_file)
     state = None if mock else read_fresh_daemon_state(state_path)
     drivers = inspect_kernel_drivers()
+    ver_status = check_liquidctl_version()
 
     lines = [
         f"# NZXT Control Tanılama Raporu (v{__version__})",
         f"- Tarih: `{time.strftime('%Y-%m-%d %H:%M:%S')}`",
         f"- Çekirdek: `{platform.platform()}`",
         f"- Python: `{platform.python_version()}`",
+        f"- liquidctl: `{ver_status.message}`",
         f"- Yapılandırma: `{cfg_file}` (Profil: `{cfg.active_profile}`, Pompa: `{cfg.pump_mode}`)",
         f"- Daemon: `{'Aktif (PID ' + str(state.daemon_pid) + ')' if state else 'Pasif / Okunamadı'}`",
         "",
@@ -143,11 +168,13 @@ def handle_cli_args(argv: list[str]) -> Optional[int]:
     """Handle non-GUI CLI flags. Returns exit code if handled, else None to launch GUI."""
     cli_flags = {
         "--status-json",
+        "--status-line",
         "--set-profile",
         "--set-rgb-preset",
         "--turbo",
         "--cancel-turbo",
         "--reinit-usb",
+        "--calibrate-fan",
         "--support-bundle",
         "--check",
     }
@@ -159,11 +186,13 @@ def handle_cli_args(argv: list[str]) -> Optional[int]:
     parser.add_argument("--state-path", type=Path, default=None)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--status-json", action="store_true", help="Waybar/Polybar JSON durumu")
+    parser.add_argument("--status-line", action="store_true", help="KDE Plasma Command Output tek satır durumu")
     parser.add_argument("--set-profile", choices=list(BUILTIN_PROFILES.keys()), help="Soğutma profilini değiştir")
     parser.add_argument("--set-rgb-preset", choices=list(RGB_PRESETS.keys()), help="RGB temasını değiştir")
     parser.add_argument("--turbo", type=int, metavar="SANIYE", help="Belirtilen saniye boyunca Turbo %%100 aç")
     parser.add_argument("--cancel-turbo", action="store_true", help="Aktif Turbo modunu iptal et")
     parser.add_argument("--reinit-usb", action="store_true", help="USB HID cihazlarını yeniden başlat")
+    parser.add_argument("--calibrate-fan", choices=list(SMART_FAN_CHANNELS), help="Kanal için güvenli PWM Min-Start kalibrasyonu yap")
     parser.add_argument("--support-bundle", action="store_true", help="Markdown tanılama raporu üret")
     parser.add_argument("--check", action="store_true", help="Sistem ve çekirdek sürücü tanılaması")
     args = parser.parse_args(argv)
@@ -187,6 +216,29 @@ def handle_cli_args(argv: list[str]) -> Optional[int]:
         state = read_fresh_daemon_state(args.state_path)
         print(json.dumps(build_waybar_payload(state), ensure_ascii=False))
         return 0
+
+    if args.status_line:
+        state = read_fresh_daemon_state(args.state_path)
+        print(build_status_line(state))
+        return 0
+
+    if args.calibrate_fan:
+        cfg = load_config(args.config)
+        cal_client: LiquidctlClient = (
+            MockLiquidctlClient()
+            if args.mock
+            else LiquidctlClient(
+                kraken_match=cfg.kraken_match,
+                smart_device_match=cfg.smart_device_match,
+                smart_device_channel=cfg.smart_device_channel,
+            )
+        )
+        res = cal_client.calibrate_fan_min_start(args.calibrate_fan, settle_sec=0.0 if args.mock else 2.0)
+        print(res.message)
+        if res.success:
+            cfg.fan_channels[args.calibrate_fan].min_duty = res.recommended_min_duty
+            save_config(cfg, args.config)
+        return 0 if res.success else 1
 
     if args.support_bundle:
         print(generate_support_bundle(args.config, args.state_path, mock=args.mock))

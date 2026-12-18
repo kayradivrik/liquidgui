@@ -31,18 +31,20 @@ class _ChannelCard(QFrame):
 
     changed = pyqtSignal()
     identify_requested = pyqtSignal(str)
+    calibrate_requested = pyqtSignal(str)
 
     def __init__(self, channel_key: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.channel_key = channel_key
         self._suppress = False
+        self._min_duty = MIN_FAN_DUTY
         self.setObjectName("subCard")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 9, 10, 9)
         layout.setSpacing(7)
 
-        # Row 1: Editable label + Identify button + live RPM readout
+        # Row 1: Editable label + Identify + Calibrate + live RPM readout
         top = QHBoxLayout()
         tag = QLabel(channel_key.upper())
         tag.setObjectName("channelTag")
@@ -51,12 +53,19 @@ class _ChannelCard(QFrame):
         self.label_edit.setPlaceholderText(f"{channel_key.upper()} adı...")
         self.label_edit.textEdited.connect(lambda _t: self._emit_change())
 
-        self.identify_btn = QPushButton("Tanı (5sn)")
+        self.identify_btn = QPushButton("Tanı")
         self.identify_btn.setObjectName("miniButton")
         self.identify_btn.setToolTip(
             f"Kasada hangi fanın {channel_key.upper()} olduğunu bulmak için 5 saniye %85 döndürür"
         )
         self.identify_btn.clicked.connect(lambda: self.identify_requested.emit(self.channel_key))
+
+        self.calibrate_btn = QPushButton("Kalibre")
+        self.calibrate_btn.setObjectName("miniButton")
+        self.calibrate_btn.setToolTip(
+            f"{channel_key.upper()} için durma/tıkırtı yapmayan güvenli minimum PWM hızını (%30-%50) ölçer"
+        )
+        self.calibrate_btn.clicked.connect(lambda: self.calibrate_requested.emit(self.channel_key))
 
         self.rpm_label = QLabel("-- RPM  (--%)")
         self.rpm_label.setObjectName("rpmBadge")
@@ -64,6 +73,7 @@ class _ChannelCard(QFrame):
         top.addWidget(tag)
         top.addWidget(self.label_edit, stretch=1)
         top.addWidget(self.identify_btn)
+        top.addWidget(self.calibrate_btn)
         top.addWidget(self.rpm_label)
         layout.addLayout(top)
 
@@ -179,7 +189,11 @@ class _ChannelCard(QFrame):
     def load_config(self, cfg: FanChannelConfig) -> None:
         self._suppress = True
         try:
+            self._min_duty = cfg.min_duty
             self.label_edit.setText(cfg.label)
+            self.calibrate_btn.setToolTip(
+                f"Kayıtlı güvenli alt sınır: %{cfg.min_duty} — yeniden kalibre etmek için tıkla"
+            )
             src_idx = self.source_combo.findData(cfg.temp_source)
             self.source_combo.setCurrentIndex(max(0, src_idx))
             self._apply_mode_ranges(cfg.mode)
@@ -200,6 +214,7 @@ class _ChannelCard(QFrame):
             temp_source=src,
             fixed_duty=val if mode == "fixed" else 50,
             offset_pct=val if mode == "curve" else 0,
+            min_duty=self._min_duty,
         ).sanitized(self.channel_key.upper())
 
     def update_live(self, rpm: Optional[int], duty: Optional[int], control_mode: str = "") -> None:
@@ -215,6 +230,7 @@ class FanStudioWidget(QWidget):
 
     apply_requested = pyqtSignal()
     identify_requested = pyqtSignal(str)
+    calibrate_requested = pyqtSignal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -315,6 +331,7 @@ class FanStudioWidget(QWidget):
         for ch in SMART_FAN_CHANNELS:
             card = _ChannelCard(ch)
             card.identify_requested.connect(self.identify_requested.emit)
+            card.calibrate_requested.connect(self.calibrate_requested.emit)
             self._cards[ch] = card
             c_layout.addWidget(card)
         layout.addWidget(self.channels_container)

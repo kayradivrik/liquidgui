@@ -71,16 +71,19 @@ class FanChannelConfig:
     temp_source: str = "liquid"  # "liquid", "gpu", or "cpu"
     fixed_duty: int = 50
     offset_pct: int = 0
+    min_duty: int = MIN_FAN_DUTY  # Calibrated safe minimum start/spin duty (30..60%)
 
     def sanitized(self, default_label: str = "Fan") -> "FanChannelConfig":
         mode = self.mode if self.mode in ("curve", "fixed") else "curve"
         src = self.temp_source if self.temp_source in VALID_FAN_TEMP_SOURCES else "liquid"
+        safe_min = max(MIN_FAN_DUTY, min(60, int(round(self.min_duty))))
         return FanChannelConfig(
             label=(self.label or default_label).strip()[:40] or default_label,
             mode=mode,
             temp_source=src,
-            fixed_duty=clamp_fan_duty(self.fixed_duty),
+            fixed_duty=max(safe_min, clamp_fan_duty(self.fixed_duty)),
             offset_pct=max(-25, min(35, int(round(self.offset_pct)))),
+            min_duty=safe_min,
         )
 
     def compute_duty(
@@ -89,9 +92,10 @@ class FanChannelConfig:
         gpu_temp_c: float | None = None,
         cpu_temp_c: float | None = None,
     ) -> int:
-        """Compute safe duty for this channel (strictly >= MIN_FAN_DUTY, never 0%)."""
+        """Compute safe duty for this channel (strictly >= max(MIN_FAN_DUTY, min_duty), never 0%)."""
+        floor = max(MIN_FAN_DUTY, min(60, int(self.min_duty)))
         if self.mode == "fixed":
-            return clamp_fan_duty(self.fixed_duty)
+            return max(floor, clamp_fan_duty(self.fixed_duty))
 
         base = curve_duty
         if self.temp_source == "gpu" and gpu_temp_c is not None:
@@ -99,7 +103,7 @@ class FanChannelConfig:
         elif self.temp_source == "cpu" and cpu_temp_c is not None:
             base = _interpolate_aux_temp(cpu_temp_c)
 
-        return clamp_fan_duty(base + self.offset_pct)
+        return max(floor, clamp_fan_duty(base + self.offset_pct))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -108,6 +112,7 @@ class FanChannelConfig:
             "temp_source": self.temp_source,
             "fixed_duty": self.fixed_duty,
             "offset_pct": self.offset_pct,
+            "min_duty": self.min_duty,
         }
 
     @classmethod
@@ -120,6 +125,7 @@ class FanChannelConfig:
             temp_source=str(data.get("temp_source", "liquid")),
             fixed_duty=int(data.get("fixed_duty", 50)),
             offset_pct=int(data.get("offset_pct", 0)),
+            min_duty=int(data.get("min_duty", MIN_FAN_DUTY)),
         ).sanitized(default_label)
 
 

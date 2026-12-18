@@ -10,16 +10,18 @@ from unittest.mock import MagicMock
 
 from nzxt_control.automation import GameDetector, TurboTimer, is_in_night_window
 from nzxt_control.autostart import is_autostart_enabled, set_autostart_enabled
-from nzxt_control.cli import build_waybar_payload, generate_support_bundle
+from nzxt_control.cli import build_status_line, build_waybar_payload, generate_support_bundle
 from nzxt_control.config import (
     AppSyncRule,
     ControlConfig,
+    FanChannelConfig,
     export_config_file,
     import_config_file,
     load_config,
     save_config,
 )
 from nzxt_control.daemon import CoolingDaemon
+from nzxt_control.diagnostics import evaluate_liquidctl_version
 from nzxt_control.health import HealthMonitor, TelemetryCsvRecorder
 from nzxt_control.liquidctl_client import (
     FanChannelReading,
@@ -279,6 +281,41 @@ class TestAdvancedFeatures(unittest.TestCase):
             # Performance at 30°C = 65% fan, and crimson RGB preset applied (tai-chi on Kraken ring)
             self.assertEqual(client._fan_duty, 65)
             self.assertIn("tai-chi", client._applied_rgb["kraken:ring"])
+
+    def test_liquidctl_version_check_calibration_and_kde_status_line(self) -> None:
+        # liquidctl version compatibility checks
+        v_ok = evaluate_liquidctl_version("liquidctl v1.13.0 (Linux-6.12)")
+        self.assertTrue(v_ok.compatible)
+        self.assertEqual(v_ok.parsed_version, (1, 13, 0))
+
+        v_old = evaluate_liquidctl_version("liquidctl v1.10.0")
+        self.assertFalse(v_old.compatible)
+
+        v_major = evaluate_liquidctl_version("liquidctl v2.0.0")
+        self.assertFalse(v_major.compatible)
+
+        # Safe PWM Min-Start calibration: simulate fan1 stalling at 30% but spinning at >= 35%
+        client = MockLiquidctlClient()
+        orig_status = client.get_status
+
+        def flaky_low_pwm_status():
+            snap = orig_status()
+            if snap.smart_device and client._channel_duties["fan1"] < 35:
+                snap.smart_device.fans[0].rpm = 0
+            return snap
+
+        client.get_status = flaky_low_pwm_status  # type: ignore[method-assign]
+        cal = client.calibrate_fan_min_start("fan1", settle_sec=0.0)
+        self.assertTrue(cal.success)
+        self.assertEqual(cal.recommended_min_duty, 35)
+        self.assertGreaterEqual(client._channel_duties["fan1"], 50)  # Restored safely after test
+
+        # FanChannelConfig honors calibrated min_duty floor
+        fcfg = FanChannelConfig(label="DC Fan", mode="curve", offset_pct=-10, min_duty=35).sanitized()
+        self.assertEqual(fcfg.compute_duty(35), 35)
+
+        # KDE Plasma single-line status helper
+        self.assertEqual(build_status_line(None), "NZXT: Servis Pasif")
 
 
 if __name__ == "__main__":
