@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Bash scripts & PKGBUILD syntax
+        run: |
+          bash -n scripts/apply-safe-defaults.sh
+          bash -n scripts/install-arch.sh
+          bash -n scripts/uninstall-arch.sh
+          bash -n scripts/nzxt-control-sleep.sh
+          bash -n packaging/PKGBUILD
+      - name: Compile Python modules
+        run: python3 -m compileall -q src tests
+      - name: Run unit test suite
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v

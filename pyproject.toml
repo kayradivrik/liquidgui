@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nzxt-liquidctl-gui"
+version = "1.0.0"
+description = "Arch Linux NZXT Kraken X ve Smart Device V2 için liquidctl tabanlı izleme ve fan/pompa kontrol arayüzü"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6>=6.6.0",
+    "psutil>=5.9.0",
+]
+
+[project.scripts]
+nzxt-control = "nzxt_control.gui.app:main"
+nzxt-control-daemon = "nzxt_control.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

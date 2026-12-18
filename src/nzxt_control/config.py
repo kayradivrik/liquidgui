@@ -1,0 +1,461 @@
+"""Configuration management, per-channel fan/pump control, RGB lighting, and cooling profiles."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List
+
+from .automation import DEFAULT_GAME_PROCESSES
+from .rgb import RgbLightingConfig
+from .safety import (
+    CurvePoint,
+    EMERGENCY_LIQUID_TEMP_C,
+    MIN_FAN_DUTY,
+    MIN_PUMP_DUTY,
+    clamp_fan_duty,
+    clamp_pump_duty,
+    sanitize_curve,
+)
+
+SYSTEM_CONFIG_PATH = Path("/etc/nzxt-control/config.json")
+USER_CONFIG_PATH = Path.home() / ".config" / "nzxt-control" / "config.json"
+
+PROFILE_LABELS: Dict[str, str] = {
+    "silent": "Sessiz",
+    "balanced": "Dengeli",
+    "performance": "Performans",
+    "custom": "Özel",
+}
+
+BUILTIN_PROFILES: Dict[str, Dict[str, List[CurvePoint]]] = {
+    "silent": {
+        "pump_curve": [(25, 45), (30, 50), (35, 65), (38, 85), (40, 100)],
+        "fan_curve": [(25, 30), (30, 35), (35, 55), (38, 80), (40, 100)],
+    },
+    "balanced": {
+        "pump_curve": [(25, 50), (30, 60), (35, 75), (38, 90), (40, 100)],
+        "fan_curve": [(25, 35), (30, 45), (35, 65), (38, 85), (40, 100)],
+    },
+    "performance": {
+        "pump_curve": [(25, 70), (30, 80), (35, 90), (38, 100), (40, 100)],
+        "fan_curve": [(25, 50), (30, 65), (35, 85), (38, 100), (40, 100)],
+    },
+}
+
+SMART_FAN_CHANNELS = ("fan1", "fan2", "fan3")
+
+DEFAULT_FAN_LABELS = {
+    "fan1": "Fan 1 (Radyatör / Ön)",
+    "fan2": "Fan 2 (Üst / Egzoz)",
+    "fan3": "Fan 3 (Arka / Kasa)",
+}
+
+
+@dataclass
+class FanChannelConfig:
+    """Per-channel fan control settings for NZXT Smart Device V2 (fan1, fan2, fan3)."""
+
+    label: str = "Fan"
+    mode: str = "curve"  # "curve" (tracks liquid temp + offset) or "fixed"
+    fixed_duty: int = 50
+    offset_pct: int = 0
+
+    def sanitized(self, default_label: str = "Fan") -> "FanChannelConfig":
+        mode = self.mode if self.mode in ("curve", "fixed") else "curve"
+        return FanChannelConfig(
+            label=(self.label or default_label).strip()[:40] or default_label,
+            mode=mode,
+            fixed_duty=clamp_fan_duty(self.fixed_duty),
+            offset_pct=max(-25, min(35, int(round(self.offset_pct)))),
+        )
+
+    def compute_duty(self, curve_duty: int) -> int:
+        """Compute safe duty for this channel (strictly >= MIN_FAN_DUTY, never 0%)."""
+        if self.mode == "fixed":
+            return clamp_fan_duty(self.fixed_duty)
+        return clamp_fan_duty(curve_duty + self.offset_pct)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "label": self.label,
+            "mode": self.mode,
+            "fixed_duty": self.fixed_duty,
+            "offset_pct": self.offset_pct,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any, default_label: str = "Fan") -> "FanChannelConfig":
+        if not isinstance(data, dict):
+            return cls(label=default_label).sanitized(default_label)
+        return cls(
+            label=str(data.get("label", default_label)),
+            mode=str(data.get("mode", "curve")),
+            fixed_duty=int(data.get("fixed_duty", 50)),
+            offset_pct=int(data.get("offset_pct", 0)),
+        ).sanitized(default_label)
+
+
+def _default_fan_channels() -> Dict[str, FanChannelConfig]:
+    return {
+        ch: FanChannelConfig(label=DEFAULT_FAN_LABELS[ch], mode="curve", fixed_duty=50, offset_pct=0)
+        for ch in SMART_FAN_CHANNELS
+    }
+
+
+@dataclass
+class AutomationConfig:
+    """GameMode, Night schedule, Smart DND, audible emergency alarm, and secondary thresholds."""
+
+    game_mode_enabled: bool = True
+    game_profile: str = "performance"
+    game_processes: List[str] = field(default_factory=lambda: list(DEFAULT_GAME_PROCESSES))
+    night_mode_enabled: bool = False
+    night_start_hour: int = 23
+    night_end_hour: int = 8
+    night_dim_rgb_pct: int = 25
+    night_turn_off_rgb: bool = False
+    night_use_silent_profile: bool = True
+    smart_dnd: bool = True
+    sound_alerts: bool = True
+    prewarn_temp_c: float = 37.5
+    gpu_boost_temp_c: float = 83.0
+
+    def sanitized(self) -> "AutomationConfig":
+        game_prof = self.game_profile if self.game_profile in BUILTIN_PROFILES else "performance"
+        clean_procs = [str(p).strip().lower() for p in (self.game_processes or []) if str(p).strip()]
+        if not clean_procs:
+            clean_procs = list(DEFAULT_GAME_PROCESSES)
+        return AutomationConfig(
+            game_mode_enabled=bool(self.game_mode_enabled),
+            game_profile=game_prof,
+            game_processes=clean_procs[:100],
+            night_mode_enabled=bool(self.night_mode_enabled),
+            night_start_hour=int(self.night_start_hour) % 24,
+            night_end_hour=int(self.night_end_hour) % 24,
+            night_dim_rgb_pct=max(10, min(100, int(round(self.night_dim_rgb_pct)))),
+            night_turn_off_rgb=bool(self.night_turn_off_rgb),
+            night_use_silent_profile=bool(self.night_use_silent_profile),
+            smart_dnd=bool(self.smart_dnd),
+            sound_alerts=bool(self.sound_alerts),
+            prewarn_temp_c=max(32.0, min(39.5, float(self.prewarn_temp_c))),
+            gpu_boost_temp_c=max(70.0, min(95.0, float(self.gpu_boost_temp_c))),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        c = self.sanitized()
+        return {
+            "game_mode_enabled": c.game_mode_enabled,
+            "game_profile": c.game_profile,
+            "game_processes": list(c.game_processes),
+            "night_mode_enabled": c.night_mode_enabled,
+            "night_start_hour": c.night_start_hour,
+            "night_end_hour": c.night_end_hour,
+            "night_dim_rgb_pct": c.night_dim_rgb_pct,
+            "night_turn_off_rgb": c.night_turn_off_rgb,
+            "night_use_silent_profile": c.night_use_silent_profile,
+            "smart_dnd": c.smart_dnd,
+            "sound_alerts": c.sound_alerts,
+            "prewarn_temp_c": c.prewarn_temp_c,
+            "gpu_boost_temp_c": c.gpu_boost_temp_c,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AutomationConfig":
+        if not isinstance(data, dict):
+            return cls().sanitized()
+        d = cls()
+        return cls(
+            game_mode_enabled=bool(data.get("game_mode_enabled", d.game_mode_enabled)),
+            game_profile=str(data.get("game_profile", d.game_profile)),
+            game_processes=list(data.get("game_processes", d.game_processes)),
+            night_mode_enabled=bool(data.get("night_mode_enabled", d.night_mode_enabled)),
+            night_start_hour=int(data.get("night_start_hour", d.night_start_hour)),
+            night_end_hour=int(data.get("night_end_hour", d.night_end_hour)),
+            night_dim_rgb_pct=int(data.get("night_dim_rgb_pct", d.night_dim_rgb_pct)),
+            night_turn_off_rgb=bool(data.get("night_turn_off_rgb", d.night_turn_off_rgb)),
+            night_use_silent_profile=bool(
+                data.get("night_use_silent_profile", d.night_use_silent_profile)
+            ),
+            smart_dnd=bool(data.get("smart_dnd", d.smart_dnd)),
+            sound_alerts=bool(data.get("sound_alerts", d.sound_alerts)),
+            prewarn_temp_c=float(data.get("prewarn_temp_c", d.prewarn_temp_c)),
+            gpu_boost_temp_c=float(data.get("gpu_boost_temp_c", d.gpu_boost_temp_c)),
+        ).sanitized()
+
+
+@dataclass
+class ControlConfig:
+    """Application & daemon configuration persisted as JSON."""
+
+    active_profile: str = "balanced"
+    pump_mode: str = "curve"  # "curve" (hardware liquid temp curve) or "fixed"
+    pump_fixed_duty: int = 65
+    pump_curve: List[CurvePoint] = field(
+        default_factory=lambda: list(BUILTIN_PROFILES["balanced"]["pump_curve"])
+    )
+    fan_curve: List[CurvePoint] = field(
+        default_factory=lambda: list(BUILTIN_PROFILES["balanced"]["fan_curve"])
+    )
+    smart_device_per_channel: bool = False
+    fan_channels: Dict[str, FanChannelConfig] = field(default_factory=_default_fan_channels)
+    rgb: RgbLightingConfig = field(default_factory=RgbLightingConfig)
+    automation: AutomationConfig = field(default_factory=AutomationConfig)
+    custom_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    poll_interval_sec: float = 2.0
+    emergency_temp_c: float = EMERGENCY_LIQUID_TEMP_C
+    kraken_match: str = "Kraken"
+    smart_device_match: str = "Smart Device V2"
+    smart_device_channel: str = "sync"
+
+    def sanitized(self) -> "ControlConfig":
+        """Return a copy with all safety invariants enforced."""
+        profile = self.active_profile if self.active_profile in PROFILE_LABELS else "balanced"
+        pump_mode = self.pump_mode if self.pump_mode in ("curve", "fixed") else "curve"
+        poll = max(1.0, min(30.0, float(self.poll_interval_sec)))
+        emergency = max(36.0, min(42.0, float(self.emergency_temp_c)))
+
+        clean_channels: Dict[str, FanChannelConfig] = {}
+        for ch in SMART_FAN_CHANNELS:
+            raw_ch = (self.fan_channels or {}).get(ch)
+            if isinstance(raw_ch, FanChannelConfig):
+                clean_channels[ch] = raw_ch.sanitized(DEFAULT_FAN_LABELS[ch])
+            else:
+                clean_channels[ch] = FanChannelConfig.from_dict(raw_ch, DEFAULT_FAN_LABELS[ch])
+
+        clean_rgb = (
+            self.rgb.sanitized()
+            if isinstance(self.rgb, RgbLightingConfig)
+            else RgbLightingConfig.from_dict(self.rgb)
+        )
+        clean_auto = (
+            self.automation.sanitized()
+            if isinstance(self.automation, AutomationConfig)
+            else AutomationConfig.from_dict(self.automation)
+        )
+
+        clean_custom: Dict[str, Dict[str, Any]] = {}
+        if isinstance(self.custom_profiles, dict):
+            for name, pdata in list(self.custom_profiles.items())[:25]:
+                clean_name = str(name).strip()[:40]
+                if clean_name and isinstance(pdata, dict):
+                    clean_custom[clean_name] = {
+                        "pump_curve": [
+                            [t, d]
+                            for t, d in sanitize_curve(
+                                pdata.get("pump_curve", self.pump_curve), min_duty=MIN_PUMP_DUTY
+                            )
+                        ],
+                        "fan_curve": [
+                            [t, d]
+                            for t, d in sanitize_curve(
+                                pdata.get("fan_curve", self.fan_curve), min_duty=MIN_FAN_DUTY
+                            )
+                        ],
+                        "rgb": RgbLightingConfig.from_dict(pdata.get("rgb", {})).to_dict(),
+                    }
+
+        return ControlConfig(
+            active_profile=profile,
+            pump_mode=pump_mode,
+            pump_fixed_duty=clamp_pump_duty(self.pump_fixed_duty),
+            pump_curve=sanitize_curve(self.pump_curve, min_duty=MIN_PUMP_DUTY),
+            fan_curve=sanitize_curve(self.fan_curve, min_duty=MIN_FAN_DUTY),
+            smart_device_per_channel=bool(self.smart_device_per_channel),
+            fan_channels=clean_channels,
+            rgb=clean_rgb,
+            automation=clean_auto,
+            custom_profiles=clean_custom,
+            poll_interval_sec=poll,
+            emergency_temp_c=emergency,
+            kraken_match=self.kraken_match or "Kraken",
+            smart_device_match=self.smart_device_match or "Smart Device V2",
+            smart_device_channel=self.smart_device_channel or "sync",
+        )
+
+    def apply_profile(self, profile_key: str) -> None:
+        """Load one of the built-in cooling profiles into this config."""
+        if profile_key not in BUILTIN_PROFILES:
+            raise ValueError(f"Bilinmeyen profil: {profile_key}")
+        self.active_profile = profile_key
+        self.pump_mode = "curve"
+        self.pump_curve = sanitize_curve(
+            BUILTIN_PROFILES[profile_key]["pump_curve"], min_duty=MIN_PUMP_DUTY
+        )
+        self.fan_curve = sanitize_curve(
+            BUILTIN_PROFILES[profile_key]["fan_curve"], min_duty=MIN_FAN_DUTY
+        )
+
+    def save_named_profile(self, name: str) -> str:
+        """Snapshot current curves & RGB under a custom named profile."""
+        clean_name = name.strip()[:40]
+        if not clean_name:
+            raise ValueError("Profil adı boş olamaz.")
+        clean = self.sanitized()
+        self.custom_profiles[clean_name] = {
+            "pump_curve": [[t, d] for t, d in clean.pump_curve],
+            "fan_curve": [[t, d] for t, d in clean.fan_curve],
+            "rgb": clean.rgb.to_dict(),
+        }
+        return clean_name
+
+    def load_named_profile(self, name: str) -> None:
+        """Load a previously saved custom profile safely."""
+        if name not in self.custom_profiles:
+            raise ValueError(f"Özel profil bulunamadı: {name}")
+        pdata = self.custom_profiles[name]
+        self.active_profile = "custom"
+        self.pump_mode = "curve"
+        self.pump_curve = sanitize_curve(pdata.get("pump_curve", self.pump_curve), min_duty=MIN_PUMP_DUTY)
+        self.fan_curve = sanitize_curve(pdata.get("fan_curve", self.fan_curve), min_duty=MIN_FAN_DUTY)
+        if "rgb" in pdata:
+            self.rgb = RgbLightingConfig.from_dict(pdata["rgb"])
+
+    def to_dict(self) -> Dict[str, Any]:
+        clean = self.sanitized()
+        return {
+            "active_profile": clean.active_profile,
+            "pump_mode": clean.pump_mode,
+            "pump_fixed_duty": clean.pump_fixed_duty,
+            "pump_curve": [[t, d] for t, d in clean.pump_curve],
+            "fan_curve": [[t, d] for t, d in clean.fan_curve],
+            "smart_device_per_channel": clean.smart_device_per_channel,
+            "fan_channels": {ch: cfg.to_dict() for ch, cfg in clean.fan_channels.items()},
+            "rgb": clean.rgb.to_dict(),
+            "automation": clean.automation.to_dict(),
+            "custom_profiles": clean.custom_profiles,
+            "poll_interval_sec": clean.poll_interval_sec,
+            "emergency_temp_c": clean.emergency_temp_c,
+            "kraken_match": clean.kraken_match,
+            "smart_device_match": clean.smart_device_match,
+            "smart_device_channel": clean.smart_device_channel,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ControlConfig":
+        defaults = cls()
+        raw_channels = data.get("fan_channels") or {}
+        fan_channels = {
+            ch: FanChannelConfig.from_dict(raw_channels.get(ch), DEFAULT_FAN_LABELS[ch])
+            for ch in SMART_FAN_CHANNELS
+        }
+        return cls(
+            active_profile=str(data.get("active_profile", defaults.active_profile)),
+            pump_mode=str(data.get("pump_mode", defaults.pump_mode)),
+            pump_fixed_duty=int(data.get("pump_fixed_duty", defaults.pump_fixed_duty)),
+            pump_curve=data.get("pump_curve", defaults.pump_curve),
+            fan_curve=data.get("fan_curve", defaults.fan_curve),
+            smart_device_per_channel=bool(
+                data.get("smart_device_per_channel", defaults.smart_device_per_channel)
+            ),
+            fan_channels=fan_channels,
+            rgb=RgbLightingConfig.from_dict(data.get("rgb", {})),
+            automation=AutomationConfig.from_dict(data.get("automation", {})),
+            custom_profiles=dict(data.get("custom_profiles", {})),
+            poll_interval_sec=float(data.get("poll_interval_sec", defaults.poll_interval_sec)),
+            emergency_temp_c=float(data.get("emergency_temp_c", defaults.emergency_temp_c)),
+            kraken_match=str(data.get("kraken_match", defaults.kraken_match)),
+            smart_device_match=str(data.get("smart_device_match", defaults.smart_device_match)),
+            smart_device_channel=str(
+                data.get("smart_device_channel", defaults.smart_device_channel)
+            ),
+        ).sanitized()
+
+
+def resolve_config_path(explicit_path: str | Path | None = None) -> Path:
+    """Resolve configuration path with env override, system path, then user path."""
+    if explicit_path:
+        return Path(explicit_path)
+
+    env_path = os.environ.get("NZXT_CONTROL_CONFIG")
+    if env_path:
+        return Path(env_path)
+
+    if SYSTEM_CONFIG_PATH.exists():
+        return SYSTEM_CONFIG_PATH
+
+    return USER_CONFIG_PATH
+
+
+def _parse_config_file(path: Path) -> ControlConfig | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        return ControlConfig.from_dict(raw)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def load_config(path: str | Path | None = None) -> ControlConfig:
+    """Load config from JSON; auto-recovers from `.bak` backup before falling back to defaults."""
+    cfg_path = resolve_config_path(path)
+    loaded = _parse_config_file(cfg_path)
+    if loaded is not None:
+        return loaded
+
+    # Power-loss corruption recovery: try last known-good `.bak` backup
+    bak_path = cfg_path.with_suffix(cfg_path.suffix + ".bak")
+    recovered = _parse_config_file(bak_path)
+    if recovered is not None:
+        return recovered
+
+    return ControlConfig().sanitized()
+
+
+def _atomic_write_with_backup(target: Path, payload: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        # Preserve previous valid config as `.bak` before replacing
+        if _parse_config_file(target) is not None:
+            bak_path = target.with_suffix(target.suffix + ".bak")
+            try:
+                shutil.copy2(target, bak_path)
+                os.chmod(bak_path, 0o664)
+            except OSError:
+                pass
+    tmp_path = target.with_suffix(".tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    try:
+        os.chmod(tmp_path, 0o664)
+    except OSError:
+        pass
+    tmp_path.replace(target)
+
+
+def save_config(config: ControlConfig, path: str | Path | None = None) -> Path:
+    """Atomically write config JSON with `.bak` safety backup. Falls back to user path if read-only."""
+    target = resolve_config_path(path)
+    payload = json.dumps(config.sanitized().to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    try:
+        _atomic_write_with_backup(target, payload)
+        return target
+    except PermissionError:
+        if path is not None or target == USER_CONFIG_PATH:
+            raise
+        _atomic_write_with_backup(USER_CONFIG_PATH, payload)
+        return USER_CONFIG_PATH
+
+
+def export_config_file(config: ControlConfig, dest_path: str | Path) -> Path:
+    """Export sanitized config to an arbitrary portable JSON file."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(config.sanitized().to_dict(), indent=2, ensure_ascii=False) + "\n"
+    dest.write_text(payload, encoding="utf-8")
+    return dest
+
+
+def import_config_file(src_path: str | Path) -> ControlConfig:
+    """Import and strictly sanitize a portable JSON config file."""
+    src = Path(src_path)
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Geçersiz yapılandırma JSON dosyası.")
+    return ControlConfig.from_dict(raw)

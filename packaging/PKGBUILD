@@ -1,0 +1,55 @@
+# Maintainer: NZXT Control Contributors
+pkgname=nzxt-liquidctl-gui
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Arch Linux NZXT Kraken X ve Smart Device V2 için liquidctl tabanlı failsafe izleme ve fan/pompa kontrol arayüzü"
+arch=('any')
+url="https://github.com/kayradivrik/liquidgui"
+license=('MIT')
+depends=('python' 'python-pyqt6' 'python-psutil' 'liquidctl')
+optdepends=(
+    'libnotify: Oyun/tam ekran sırasında kritik masaüstü bildirimleri'
+    'nvidia-utils: nvidia-smi ile NVIDIA GPU sıcaklığı izleme'
+)
+backup=('etc/nzxt-control/config.json')
+source=()
+sha256sums=()
+
+package() {
+    local repo_root="${startdir}/.."
+
+    # Pure Python paketini /opt/nzxt-control altına kur (sistem Python'unu kirletmez)
+    install -dm755 "${pkgdir}/opt/nzxt-control"
+    cp -r "${repo_root}/src/nzxt_control" "${pkgdir}/opt/nzxt-control/nzxt_control"
+    python3 -m compileall -q "${pkgdir}/opt/nzxt-control/nzxt_control"
+
+    # Komut satırı başlatıcıları
+    install -dm755 "${pkgdir}/usr/bin"
+    cat <<'EOF' > "${pkgdir}/usr/bin/nzxt-control"
+#!/usr/bin/env bash
+export PYTHONPATH="/opt/nzxt-control${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m nzxt_control "$@"
+EOF
+    chmod 755 "${pkgdir}/usr/bin/nzxt-control"
+
+    cat <<'EOF' > "${pkgdir}/usr/bin/nzxt-control-daemon"
+#!/usr/bin/env bash
+export PYTHONPATH="/opt/nzxt-control${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m nzxt_control.daemon "$@"
+EOF
+    chmod 755 "${pkgdir}/usr/bin/nzxt-control-daemon"
+
+    # Failsafe başlangıç betiği ve uyku/uyanma kancası
+    install -Dm755 "${repo_root}/scripts/apply-safe-defaults.sh" "${pkgdir}/usr/bin/nzxt-apply-safe-defaults"
+    install -Dm755 "${repo_root}/scripts/nzxt-control-sleep.sh" "${pkgdir}/usr/lib/systemd/system-sleep/nzxt-control-resume"
+
+    # Varsayılan yapılandırma, udev kuralı, systemd servisi ve masaüstü girişi
+    install -dm775 "${pkgdir}/etc/nzxt-control"
+    install -Dm664 "${repo_root}/config/default-config.json" "${pkgdir}/etc/nzxt-control/config.json"
+    install -Dm644 "${repo_root}/udev/71-nzxt-liquidctl.rules" "${pkgdir}/usr/lib/udev/rules.d/71-nzxt-liquidctl.rules"
+    install -Dm644 "${repo_root}/systemd/nzxt-control.service" "${pkgdir}/usr/lib/systemd/system/nzxt-control.service"
+    sed -i 's|/usr/local/bin/nzxt-apply-safe-defaults|/usr/bin/nzxt-apply-safe-defaults|g' \
+        "${pkgdir}/usr/lib/systemd/system/nzxt-control.service"
+    install -Dm644 "${repo_root}/packaging/nzxt-control.desktop" "${pkgdir}/usr/share/applications/nzxt-control.desktop"
+    install -Dm644 "${repo_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

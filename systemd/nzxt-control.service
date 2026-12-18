@@ -1,0 +1,27 @@
+[Unit]
+Description=NZXT Kraken X & Smart Device V2 Cooling Controller and Failsafe Daemon
+After=systemd-udev-settle.service multi-user.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=notify
+WatchdogSec=30
+NotifyAccess=main
+Environment=PYTHONPATH=/opt/nzxt-control
+# /run/nzxt-control dizinini wheel grubuyla paylaş (tek-yazıcı state.json ve liquidctl.lock)
+RuntimeDirectory=nzxt-control
+RuntimeDirectoryMode=0775
+Group=wheel
+UMask=0002
+# Açılışta hemen güvenli donanım eğrisini (min %40 pompa, min %30 fan, 40°C -> %100) uygula
+ExecStartPre=/usr/local/bin/nzxt-apply-safe-defaults
+# Arka planda sürekli sıvı sıcaklığını izleyip Smart Device V2 fanlarını ve tüm failsafe katmanlarını yönet
+ExecStart=/usr/bin/python3 -m nzxt_control.daemon --config /etc/nzxt-control/config.json --state-path /run/nzxt-control/state.json --no-init
+ExecReload=/bin/kill -HUP $MAINPID
+# Çökme veya Watchdog donma tespitinde 3 saniye içinde güvenli başlangıçla yeniden başlat
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

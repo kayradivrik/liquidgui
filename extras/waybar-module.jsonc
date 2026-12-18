@@ -1,0 +1,19 @@
+// Arch Linux Waybar özel modül şablonu (sıfır USB yükü — doğrudan /run/nzxt-control/state.json okur)
+// ~/.config/waybar/config.jsonc dosyasına ekleyin:
+{
+  "custom/nzxt": {
+    "exec": "nzxt-control --status-json",
+    "return-type": "json",
+    "interval": 2,
+    "on-click": "nzxt-control",
+    "on-click-right": "nzxt-control --turbo 300",
+    "on-click-middle": "nzxt-control --cancel-turbo"
+  }
+}
+
+// ~/.config/waybar/style.css için önerilen renk sınıfları:
+// #custom-nzxt.normal { color: #38bdf8; }
+// #custom-nzxt.warning { color: #fbbf24; }
+// #custom-nzxt.turbo { color: #f59e0b; font-weight: bold; }
+// #custom-nzxt.critical { background-color: #dc2626; color: #ffffff; font-weight: bold; }
+// #custom-nzxt.disconnected { color: #64748b; }

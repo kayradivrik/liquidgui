@@ -1,0 +1,20 @@
+# NZXT Kraken X ve NZXT Smart Device V2 için root olmadan erişim (udev) kuralları
+# Kurulum: sudo cp udev/71-nzxt-liquidctl.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# NZXT Kraken X2 (X42, X52, X62, X72)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="170e", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="170e", MODE="0660", GROUP="wheel", TAG+="uaccess"
+
+# NZXT Kraken X3 (X53, X63, X73 ve RGB varyantları)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2007", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2007", MODE="0660", GROUP="wheel", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2014", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2014", MODE="0660", GROUP="wheel", TAG+="uaccess"
+
+# NZXT Smart Device V2
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2006", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="2006", MODE="0660", GROUP="wheel", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="200d", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="200d", MODE="0660", GROUP="wheel", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="200f", MODE="0660", GROUP="wheel", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1e71", ATTRS{idProduct}=="200f", MODE="0660", GROUP="wheel", TAG+="uaccess"

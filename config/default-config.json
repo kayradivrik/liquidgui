@@ -1,0 +1,79 @@
+{
+  "active_profile": "balanced",
+  "pump_mode": "curve",
+  "pump_fixed_duty": 65,
+  "pump_curve": [
+    [25, 50],
+    [30, 60],
+    [35, 75],
+    [38, 90],
+    [40, 100]
+  ],
+  "fan_curve": [
+    [25, 35],
+    [30, 45],
+    [35, 65],
+    [38, 85],
+    [40, 100]
+  ],
+  "smart_device_per_channel": false,
+  "fan_channels": {
+    "fan1": {
+      "label": "Fan 1 (Radyatör / Ön)",
+      "mode": "curve",
+      "fixed_duty": 50,
+      "offset_pct": 0
+    },
+    "fan2": {
+      "label": "Fan 2 (Üst / Egzoz)",
+      "mode": "curve",
+      "fixed_duty": 50,
+      "offset_pct": 0
+    },
+    "fan3": {
+      "label": "Fan 3 (Arka / Kasa)",
+      "mode": "curve",
+      "fixed_duty": 50,
+      "offset_pct": 0
+    }
+  },
+  "rgb": {
+    "enabled": true,
+    "emergency_red_alert": true,
+    "kraken_sync": false,
+    "kraken_ring": {
+      "mode": "liquid-temp",
+      "colors": ["00d4ff"],
+      "speed": "normal",
+      "direction": "forward",
+      "brightness": 100
+    },
+    "kraken_logo": {
+      "mode": "fixed",
+      "colors": ["f8fafc"],
+      "speed": "normal",
+      "direction": "forward",
+      "brightness": 90
+    },
+    "smart_sync": true,
+    "smart_led1": {
+      "mode": "liquid-temp",
+      "colors": ["00d4ff"],
+      "speed": "normal",
+      "direction": "forward",
+      "brightness": 100
+    },
+    "smart_led2": {
+      "mode": "liquid-temp",
+      "colors": ["00d4ff"],
+      "speed": "normal",
+      "direction": "forward",
+      "brightness": 100
+    }
+  },
+  "poll_interval_sec": 2.0,
+  "emergency_temp_c": 40.0,
+  "kraken_match": "Kraken",
+  "smart_device_match": "Smart Device V2",
+  "smart_device_channel": "sync"
+}

@@ -1,0 +1,210 @@
+"""Comprehensive unit tests covering all 30 stability, health, automation, and CLI features."""
+
+import datetime
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from nzxt_control.automation import GameDetector, TurboTimer, is_in_night_window
+from nzxt_control.autostart import is_autostart_enabled, set_autostart_enabled
+from nzxt_control.cli import build_waybar_payload, generate_support_bundle
+from nzxt_control.config import (
+    ControlConfig,
+    export_config_file,
+    import_config_file,
+    load_config,
+    save_config,
+)
+from nzxt_control.daemon import CoolingDaemon
+from nzxt_control.health import HealthMonitor, TelemetryCsvRecorder
+from nzxt_control.liquidctl_client import (
+    FanChannelReading,
+    HardwareSnapshot,
+    KrakenStatus,
+    MockLiquidctlClient,
+    SmartDeviceStatus,
+)
+from nzxt_control.safety import MAX_DUTY
+from nzxt_control.sensors import SystemTemps
+from nzxt_control.state import consume_daemon_command, send_daemon_command
+
+
+class TestAdvancedFeatures(unittest.TestCase):
+    def test_config_backup_auto_recovers_after_corruption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = ControlConfig()
+            cfg.apply_profile("performance")
+            save_config(cfg, cfg_path)
+
+            # Second save creates `.bak` of the valid config
+            cfg.apply_profile("silent")
+            save_config(cfg, cfg_path)
+            self.assertTrue(cfg_path.with_suffix(".json.bak").exists())
+
+            # Simulate sudden power-loss corruption of main config.json
+            cfg_path.write_text("{CORRUPT_POWER_LOSS", encoding="utf-8")
+            recovered = load_config(cfg_path)
+            # Recovered from `.bak` (performance), not wiped to default balanced!
+            self.assertEqual(recovered.active_profile, "performance")
+
+    def test_custom_named_profiles_and_export_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            export_path = Path(tmp) / "shared-profile.json"
+            cfg = ControlConfig()
+            cfg.apply_profile("performance")
+            cfg.save_named_profile("Yaz Oyun")
+            cfg.apply_profile("silent")
+            cfg.load_named_profile("Yaz Oyun")
+            self.assertEqual(dict(cfg.fan_curve)[30], 65)
+
+            export_config_file(cfg, export_path)
+            imported = import_config_file(export_path)
+            self.assertIn("Yaz Oyun", imported.custom_profiles)
+
+    def test_game_detector_activation_and_exit_cooldown(self) -> None:
+        gd = GameDetector(exit_cooldown_sec=30.0)
+        active, name = gd.evaluate(True, ["cs2", "gamescope"], ["bash", "cs2"], now=100.0)
+        self.assertTrue(active)
+        self.assertEqual(name, "cs2")
+
+        # 10s after exit: still inside cooldown -> no profile flapping
+        active, _ = gd.evaluate(True, ["cs2"], ["bash"], now=110.0)
+        self.assertTrue(active)
+
+        # 35s after exit: cleanly deactivated
+        active, name = gd.evaluate(True, ["cs2"], ["bash"], now=135.0)
+        self.assertFalse(active)
+        self.assertEqual(name, "")
+
+    def test_night_schedule_wraps_across_midnight(self) -> None:
+        self.assertTrue(is_in_night_window(23, 8, datetime.datetime(2026, 12, 18, 23, 30)))
+        self.assertTrue(is_in_night_window(23, 8, datetime.datetime(2026, 12, 19, 3, 15)))
+        self.assertFalse(is_in_night_window(23, 8, datetime.datetime(2026, 12, 19, 14, 0)))
+
+    def test_turbo_timer_countdown_and_cancel(self) -> None:
+        tt = TurboTimer()
+        tt.activate(300.0, now=1000.0)
+        self.assertTrue(tt.is_active(now=1100.0))
+        self.assertEqual(tt.remaining_sec(now=1100.0), 200)
+        self.assertFalse(tt.is_active(now=1305.0))
+        tt.activate(300.0, now=2000.0)
+        tt.cancel()
+        self.assertFalse(tt.is_active(now=2010.0))
+
+    def test_health_monitor_dt_dt_fan_stall_pump_wear_delta_stuck_and_gpu_floor(self) -> None:
+        hm = HealthMonitor(gpu_boost_temp_c=83.0, prewarn_liquid_temp_c=37.5)
+
+        def make_snap(liq: float, rpm: int, p_duty: int, f1_rpm: int) -> HardwareSnapshot:
+            return HardwareSnapshot(
+                kraken=KrakenStatus(liquid_temp_c=liq, pump_rpm=rpm, pump_duty_pct=p_duty),
+                smart_device=SmartDeviceStatus(
+                    fans=[FanChannelReading(name="Fan 1", rpm=f1_rpm, duty_pct=50)]
+                ),
+            )
+
+        # Baseline normal spin so Fan 1 is known active
+        a0 = hm.evaluate(make_snap(32.0, 2200, 65, 1100), SystemTemps(cpu_temp_c=55.0, gpu_temp_c=60.0), now=100.0)
+        self.assertEqual(a0.score, 100)
+
+        # Fast liquid spike (+2.0°C in 30s = +4.0°C/min) + Fan 1 stalls + GPU hits 85°C + pump degraded
+        hm.evaluate(make_snap(33.0, 800, 70, 0), SystemTemps(cpu_temp_c=88.0, gpu_temp_c=85.0), now=115.0)
+        hm.evaluate(make_snap(33.5, 800, 70, 0), SystemTemps(cpu_temp_c=88.0, gpu_temp_c=85.0), now=125.0)
+        a3 = hm.evaluate(make_snap(34.5, 800, 70, 0), SystemTemps(cpu_temp_c=88.0, gpu_temp_c=85.0), now=135.0)
+
+        self.assertGreaterEqual(a3.liquid_rate_c_per_min, 2.0)
+        self.assertIn("Fan 1", a3.fan_stall_channels)
+        self.assertTrue(a3.pump_degraded)
+        self.assertGreaterEqual(a3.gpu_fan_floor_pct, 75)
+        self.assertGreaterEqual(a3.recommended_fan_boost_pct, 25)
+        self.assertLess(a3.score, 60)
+
+        # Stuck sensor detection (same liquid temp for >= 180s while CPU swings >= 25°C)
+        hm2 = HealthMonitor()
+        hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=40.0), now=1000.0)
+        stuck = hm2.evaluate(make_snap(31.0, 2000, 60, 1000), SystemTemps(cpu_temp_c=72.0), now=1200.0)
+        self.assertTrue(stuck.stuck_sensor)
+
+    def test_daemon_gamemode_turbo_command_and_waybar_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            cmd_path = Path(tmp) / "command.json"
+
+            cfg = ControlConfig()
+            cfg.apply_profile("silent")
+            cfg.automation.game_mode_enabled = True
+            cfg.automation.game_profile = "performance"
+            save_config(cfg, cfg_path)
+
+            client = MockLiquidctlClient()
+            client.set_simulated_liquid_temp(30.0)
+
+            daemon = CoolingDaemon(
+                config_path=cfg_path,
+                state_path=state_path,
+                command_path=cmd_path,
+                client=client,
+                initialize_on_start=False,
+                notifications=MagicMock(),
+                sys_temps_reader=lambda: SystemTemps(cpu_temp_c=64.0, gpu_temp_c=70.0),
+                kernel_warnings_reader=lambda: [],
+                process_list_reader=lambda: ["bash", "gamescope", "cs2"],
+            )
+
+            # GameMode should auto-switch from silent (35% at 30°C) to performance (65% at 30°C)!
+            st = daemon.tick()
+            self.assertTrue(st.game_mode_active)
+            self.assertEqual(st.active_profile, "performance")
+            self.assertEqual(client._fan_duty, 65)
+
+            # Trigger Turbo %100 via command.json (unprivileged wheel IPC)
+            self.assertTrue(send_daemon_command("turbo", {"duration_sec": 300}, command_path=cmd_path))
+            st_turbo = daemon.tick()
+            self.assertGreater(st_turbo.turbo_remaining_sec, 0)
+            self.assertEqual(client._fan_duty, MAX_DUTY)
+
+            # Waybar JSON payload must cleanly report turbo class and tooltip
+            wb = build_waybar_payload(st_turbo)
+            self.assertEqual(wb["class"], "turbo")
+            self.assertIn("30.0°C", str(wb["text"]))
+            self.assertIn("Oyun Modu", str(wb["tooltip"]))
+
+            # Support bundle Markdown generation
+            report = generate_support_bundle(cfg_path, state_path, mock=True)
+            self.assertIn("NZXT Control Tanılama Raporu", report)
+
+    def test_csv_recorder_and_xdg_autostart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = TelemetryCsvRecorder()
+            csv_path = rec.start(Path(tmp))
+            rec.record(
+                MockLiquidctlClient().get_status(),
+                SystemTemps(cpu_temp_c=50.0, gpu_temp_c=45.0),
+                profile="balanced",
+                emergency=False,
+            )
+            rec.stop()
+            lines = csv_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("liquid_temp_c", lines[0])
+
+            auto_file = Path(tmp) / "nzxt-control.desktop"
+            self.assertFalse(is_autostart_enabled(auto_file))
+            set_autostart_enabled(True, auto_file)
+            self.assertTrue(is_autostart_enabled(auto_file))
+            set_autostart_enabled(False, auto_file)
+            self.assertFalse(is_autostart_enabled(auto_file))
+
+            cmd_file = Path(tmp) / "cmd.json"
+            send_daemon_command("reinit_usb", {}, command_path=cmd_file)
+            consumed = consume_daemon_command(cmd_file)
+            self.assertEqual(consumed["action"], "reinit_usb")  # type: ignore[index]
+            self.assertIsNone(consume_daemon_command(cmd_file))
+
+
+if __name__ == "__main__":
+    unittest.main()

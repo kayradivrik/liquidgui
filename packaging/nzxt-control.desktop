@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NZXT Control
+GenericName=NZXT Kraken X & Smart Device V2 Kontrol
+Comment=NZXT sıvı soğutucu sıcaklık izleme, fan ve pompa eğrisi kontrolü
+Exec=nzxt-control
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;HardwareSettings;
+Keywords=nzxt;kraken;liquidctl;fan;pump;cooling;temperature;
+StartupNotify=true
